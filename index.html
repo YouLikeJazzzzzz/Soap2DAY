@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tuner</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <!-- Sign in -->
+    <section id="login" class="login hidden">
+      <form id="login-form" class="login-card" autocomplete="off">
+        <h1>Tuner</h1>
+        <p class="muted">Sign in with your provider's Xtream Codes details.</p>
+        <label>Server URL<input id="f-server" placeholder="http://example.com:8080" required /></label>
+        <label>Username<input id="f-user" required /></label>
+        <label>Password<input id="f-pass" type="password" required /></label>
+        <label class="check"><input id="f-remember" type="checkbox" checked /> Remember me</label>
+        <button id="login-btn" type="submit">Sign in</button>
+        <p id="login-error" class="error"></p>
+      </form>
+    </section>
+
+    <!-- Main app -->
+    <section id="app" class="app hidden">
+      <nav class="sidebar">
+        <div class="brand">Tuner</div>
+        <button class="nav" data-view="live">Live TV</button>
+        <button class="nav" data-view="movie">Movies</button>
+        <button class="nav" data-view="series">Series</button>
+        <button class="nav" data-view="favs">Favorites</button>
+        <button class="nav" data-view="account">Account</button>
+        <div class="spacer"></div>
+        <button id="logout" class="nav subtle">Sign out</button>
+      </nav>
+
+      <aside id="cats" class="cats"></aside>
+
+      <main class="content">
+        <header class="toolbar">
+          <h2 id="view-title"></h2>
+          <input id="search" type="search" placeholder="Search" />
+        </header>
+        <div id="status" class="status"></div>
+        <div id="list"></div>
+        <button id="more" class="more hidden">Show more</button>
+      </main>
+    </section>
+
+    <!-- Details (movie / series) -->
+    <div id="details" class="overlay hidden">
+      <div class="details-card">
+        <button class="close" data-close="details">✕</button>
+        <div id="details-body"></div>
+      </div>
+    </div>
+
+    <!-- Player -->
+    <div id="player" class="overlay player hidden">
+      <div class="player-top">
+        <div>
+          <div id="p-title" class="p-title"></div>
+          <div id="p-epg" class="p-epg"></div>
+        </div>
+        <div class="p-actions">
+          <button id="p-external">Open in VLC</button>
+          <button class="close" data-close="player">✕</button>
+        </div>
+      </div>
+      <video id="video" controls autoplay></video>
+      <div id="p-error" class="p-error hidden"></div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
