@@ -20,11 +20,14 @@ struct AppState {
     proxy_base: String,
     account: Mutex<Option<Account>>,
     has_ffmpeg: bool,
+    /// Human-readable report of the ffmpeg search, for diagnostics.
+    ffmpeg_report: String,
 }
 
 /// Finds an ffmpeg binary: an explicit override, then one bundled as a resource
-/// next to the app, then whatever is on PATH. Returns None if none runs.
-fn resolve_ffmpeg(app: &tauri::App) -> Option<String> {
+/// next to the app, then whatever is on PATH. Returns the path it will use (if
+/// any) plus a report of every candidate tried, for diagnostics.
+fn resolve_ffmpeg(app: &tauri::App) -> (Option<String>, String) {
     let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("TUNER_FFMPEG") {
@@ -37,8 +40,11 @@ fn resolve_ffmpeg(app: &tauri::App) -> Option<String> {
     }
     candidates.push(exe.into()); // PATH
 
-    for c in candidates {
-        let runs = std::process::Command::new(&c)
+    let mut report = String::new();
+    let mut found = None;
+    for c in &candidates {
+        let exists = c.is_absolute() && c.exists();
+        let runs = std::process::Command::new(c)
             .arg("-version")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -46,11 +52,17 @@ fn resolve_ffmpeg(app: &tauri::App) -> Option<String> {
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        if runs {
-            return Some(c.to_string_lossy().into_owned());
+        report.push_str(&format!(
+            "{} exists={} runs={}\n",
+            c.display(),
+            if c.is_absolute() { exists.to_string() } else { "(PATH)".into() },
+            runs
+        ));
+        if runs && found.is_none() {
+            found = Some(c.to_string_lossy().into_owned());
         }
     }
-    None
+    (found, report)
 }
 
 #[derive(Serialize)]
@@ -151,6 +163,20 @@ fn ffmpeg_log() -> String {
             lines.iter().rev().take(4).rev().cloned().collect::<Vec<_>>().join("\n")
         })
         .unwrap_or_default()
+}
+
+/// Full diagnostic: whether ffmpeg was found, the paths tried, and its last log.
+#[tauri::command]
+fn diagnostics(state: State<'_, AppState>) -> String {
+    let mut out = format!(
+        "ffmpeg found: {}\n--- paths tried ---\n{}",
+        state.has_ffmpeg, state.ffmpeg_report
+    );
+    let log = ffmpeg_log();
+    if !log.is_empty() {
+        out.push_str(&format!("--- ffmpeg log ---\n{log}"));
+    }
+    out
 }
 
 #[tauri::command]
@@ -279,16 +305,17 @@ pub fn run() {
                 .user_agent("VLC/3.0.21 LibVLC/3.0.21")
                 .connect_timeout(Duration::from_secs(15))
                 .build()?;
-            let ffmpeg = resolve_ffmpeg(app);
+            let (ffmpeg, ffmpeg_report) = resolve_ffmpeg(app);
             let has_ffmpeg = ffmpeg.is_some();
             let proxy_base = tauri::async_runtime::block_on(proxy::start(http.clone(), ffmpeg))?;
-            app.manage(AppState { http, proxy_base, account: Mutex::new(None), has_ffmpeg });
+            app.manage(AppState { http, proxy_base, account: Mutex::new(None), has_ffmpeg, ffmpeg_report });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             proxy_base,
             transcode_ready,
             ffmpeg_log,
+            diagnostics,
             login,
             restore_session,
             saved_login,

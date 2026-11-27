@@ -719,6 +719,7 @@ interface Vod {
 let vod: Vod | null = null;
 let vodWatchdog = 0;
 let escalating = false;
+let lastHlsError = "";
 
 /** The webview often stalls on an unsupported movie without firing an `error`
  *  (black screen, no progress), so we also time out: if playback hasn't advanced
@@ -760,10 +761,14 @@ function vodPlaybackFailed(): void {
   }
   clearTimeout(vodWatchdog);
   showError("This video couldn't be played in the app.");
-  // Surface ffmpeg's own error to help diagnose.
-  invoke<string>("ffmpeg_log")
-    .then((log) => {
-      if (log) $("p-error").insertAdjacentHTML("beforeend", `<br><br><span class="muted" style="font-size:12px;white-space:pre-wrap">${esc(log)}</span>`);
+  // Surface a full diagnostic (ffmpeg found? paths? log? player error?).
+  invoke<string>("diagnostics")
+    .then((d) => {
+      const extra = lastHlsError ? `\n--- player ---\n${lastHlsError}` : "";
+      $("p-error").insertAdjacentHTML(
+        "beforeend",
+        `<br><br><span class="muted" style="font-size:11px;white-space:pre-wrap;text-align:left;display:block">${esc(d + extra)}</span>`,
+      );
     })
     .catch(() => {});
 }
@@ -804,7 +809,10 @@ async function startTranscode(mode: "audio" | "full", atSeconds: number): Promis
       fragLoadingMaxRetry: 12,
     });
     hls.on(Hls.Events.ERROR, (_e, data) => {
-      if (data.fatal) vodPlaybackFailed();
+      if (data.fatal) {
+        lastHlsError = `${data.type}/${data.details}`;
+        vodPlaybackFailed();
+      }
     });
     hls.loadSource(playlist);
     hls.attachMedia(video);
