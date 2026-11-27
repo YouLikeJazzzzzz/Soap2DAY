@@ -51,6 +51,8 @@ jobs:
           npm i ffmpeg-static@5.2.0 --no-save
           node -e "const p=require('ffmpeg-static'),fs=require('fs'),P=require('path');const d='src-tauri/resources/ffmpeg';fs.mkdirSync(d,{recursive:true});const dst=P.join(d,process.platform==='win32'?'ffmpeg.exe':'ffmpeg');fs.copyFileSync(p,dst);console.log('ffmpeg ->',dst)"
           if [ "$RUNNER_OS" != "Windows" ]; then chmod +x src-tauri/resources/ffmpeg/ffmpeg; fi
+          # Apple Silicon refuses to run an unsigned binary; ad-hoc sign it.
+          if [ "$RUNNER_OS" == "macOS" ]; then codesign --force --sign - src-tauri/resources/ffmpeg/ffmpeg; fi
 
       - run: npx tauri build ${{ matrix.args }}
 

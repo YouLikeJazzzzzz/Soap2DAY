@@ -574,6 +574,9 @@ function stopMediaOnly() {
 function stopPlayback() {
   stopMediaOnly();
   clearInterval(epgTimer);
+  clearTimeout(vodWatchdog);
+  vodWatchdog = 0;
+  escalating = false;
   resumeKey = "";
   currentUpstream = "";
   vod = null;
@@ -714,6 +717,18 @@ interface Vod {
   offset: number;
 }
 let vod: Vod | null = null;
+let vodWatchdog = 0;
+let escalating = false;
+
+/** The webview often stalls on an unsupported movie without firing an `error`
+ *  (black screen, no progress), so we also time out: if playback hasn't advanced
+ *  past the first second within `ms`, move to the next playback method. */
+function armWatchdog(ms: number) {
+  clearTimeout(vodWatchdog);
+  vodWatchdog = window.setTimeout(() => {
+    if (vod && video.currentTime < 0.6) vodPlaybackFailed();
+  }, ms);
+}
 
 function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
   openPlayer(title);
@@ -722,21 +737,22 @@ function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
   invoke<string>("stream_url", { kind: item.kind, id: item.id, ext: item.ext }).then((url) => {
     currentUpstream = url;
     vod = { upstream: url, durationSecs, startAt, stage: "direct", offset: 0 };
-    // Try the webview's own decoder first; vodPlaybackFailed() escalates on error.
+    // Try the webview's own decoder first; escalate on error OR on a stall.
     setNativeControls(true);
     video.src = proxied(url);
     if (startAt > 0) video.addEventListener("loadedmetadata", () => (video.currentTime = startAt), { once: true });
     video.play().catch(() => {});
+    armWatchdog(6000);
   });
 }
 
-/** Called when the current VOD source errors: step to the next playback method. */
+/** Steps to the next playback method: direct -> audio transcode -> full -> give up. */
 function vodPlaybackFailed() {
-  if (!vod) return;
+  if (!vod || escalating) return;
   const resumeAt = currentVodTime() || vod.startAt;
   if (vod.stage === "direct" && transcodeReady) return startTranscode("audio", resumeAt);
   if (vod.stage === "audio" && transcodeReady) return startTranscode("full", vod.offset || resumeAt);
-  // Nothing left to try.
+  clearTimeout(vodWatchdog);
   showError("This video couldn't be played in the app.");
 }
 
@@ -745,12 +761,15 @@ function startTranscode(mode: "audio" | "full", atSeconds: number) {
   if (!vod) return;
   vod.stage = mode;
   vod.offset = Math.max(0, Math.floor(atSeconds));
+  escalating = true; // cleared on loadstart of the new source
   hideError();
   stopMediaOnly();
   setNativeControls(false);
   video.src = transcodeSrc(vod.upstream, mode, vod.offset);
   video.play().catch(() => {});
   updateTbar();
+  // Transcoding takes a moment to produce the first frames; allow more time.
+  armWatchdog(mode === "audio" ? 12000 : 18000);
 }
 
 /** Absolute position in the movie, accounting for the transcode offset. */
@@ -774,6 +793,11 @@ function saveResume() {
 
 let lastSave = 0;
 video.addEventListener("timeupdate", () => {
+  // Real playback progress: cancel the stall watchdog.
+  if (vodWatchdog && video.currentTime > 0.6) {
+    clearTimeout(vodWatchdog);
+    vodWatchdog = 0;
+  }
   if (Date.now() - lastSave > 5000) {
     lastSave = Date.now();
     saveResume();
@@ -872,6 +896,7 @@ $("details").addEventListener("click", (ev) => {
 // Movies and episodes don't zap.
 video.addEventListener("loadstart", () => {
   mediaSwitching = false;
+  escalating = false; // the escalated source is now loading
   if (resumeKey) liveIndex = -1;
 });
 
