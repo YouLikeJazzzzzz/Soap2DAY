@@ -785,15 +785,17 @@ async function startTranscode(mode: "audio" | "full", atSeconds: number): Promis
   stopMediaOnly();
   setNativeControls(false);
   updateTbar();
-  // Transcoding takes a moment to produce the first segment; allow time.
-  armWatchdog(mode === "audio" ? 16000 : 22000);
 
-  // Ask the backend to start the ffmpeg HLS session, then play its playlist.
+  // Ask the backend to start the ffmpeg HLS session. It only returns once the
+  // playlist and first segment exist, so the player won't 404 and give up.
   let playlist: string;
   try {
     const q = `u=${encodeURIComponent(upstream)}&mode=${mode}&start=${vod.offset}`;
     const res = await fetch(`${proxyBase}/hlsstart?${q}`);
-    if (!res.ok) throw new Error(`hlsstart ${res.status}`);
+    if (!res.ok) {
+      lastHlsError = (await res.text().catch(() => "")).slice(0, 400);
+      throw new Error(`hlsstart ${res.status}`);
+    }
     const id = (await res.text()).trim();
     playlist = `${proxyBase}/hls/${id}/index.m3u8`;
   } catch {
@@ -802,12 +804,7 @@ async function startTranscode(mode: "audio" | "full", atSeconds: number): Promis
   if (!vod || vod.stage !== mode) return; // superseded while awaiting
 
   if (Hls.isSupported()) {
-    hls = new Hls({
-      manifestLoadingMaxRetry: 12,
-      manifestLoadingRetryDelay: 600,
-      levelLoadingMaxRetry: 12,
-      fragLoadingMaxRetry: 12,
-    });
+    hls = new Hls({ manifestLoadingMaxRetry: 8, levelLoadingMaxRetry: 8, fragLoadingMaxRetry: 8 });
     hls.on(Hls.Events.ERROR, (_e, data) => {
       if (data.fatal) {
         lastHlsError = `${data.type}/${data.details}`;
@@ -822,6 +819,8 @@ async function startTranscode(mode: "audio" | "full", atSeconds: number): Promis
     video.src = playlist;
     video.play().catch(() => {});
   }
+  // The manifest is ready now; if frames still don't come, escalate.
+  armWatchdog(12000);
 }
 
 /** Absolute position in the movie, accounting for the transcode offset. */

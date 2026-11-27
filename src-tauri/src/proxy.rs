@@ -278,6 +278,8 @@ async fn hls_start(
         .stderr(stderr)
         .stdout(std::process::Stdio::null())
         .args(["-hide_banner", "-loglevel", "error"]);
+    // Limit probing so playback starts quickly on a slow remote source.
+    cmd.args(["-analyzeduration", "3000000", "-probesize", "5000000"]);
     if let Some(s) = start {
         cmd.arg("-ss").arg(format!("{s:.3}"));
     }
@@ -290,7 +292,7 @@ async fn hls_start(
     cmd.args(["-c:a", "aac", "-ac", "2", "-b:a", "192k"]);
     cmd.args([
         "-f", "hls",
-        "-hls_time", "4",
+        "-hls_time", "2",
         "-hls_list_size", "0",
         "-hls_flags", "independent_segments+temp_file",
         "-hls_segment_type", "mpegts",
@@ -305,9 +307,24 @@ async fn hls_start(
 
     // Install as the single active session; dropping the old one kills it and
     // removes its files.
+    let playlist = dir.join("index.m3u8");
     *st.hls.lock().unwrap() = Some(HlsSession { id: id.clone(), dir, child });
 
-    cors((StatusCode::OK, id).into_response())
+    // Wait until the playlist exists and lists a segment, so the player never
+    // sees a 404 and gives up. A remote movie can take a while to start.
+    for _ in 0..80 {
+        if let Ok(txt) = std::fs::read_to_string(&playlist) {
+            if txt.contains(".ts") {
+                return cors((StatusCode::OK, id).into_response());
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    }
+
+    // Timed out: ffmpeg never produced a segment. Report its error and clean up.
+    let log = std::fs::read_to_string(std::env::temp_dir().join("tuner-ffmpeg.log")).unwrap_or_default();
+    *st.hls.lock().unwrap() = None;
+    fail(StatusCode::GATEWAY_TIMEOUT, format!("transcode produced nothing. {log}"))
 }
 
 /// Serves a file (playlist or segment) from the active HLS session's temp dir.
