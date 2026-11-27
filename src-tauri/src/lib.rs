@@ -142,6 +142,17 @@ fn transcode_ready(state: State<'_, AppState>) -> bool {
     state.has_ffmpeg
 }
 
+/// Last few lines of ffmpeg's stderr, for diagnosing a failed transcode.
+#[tauri::command]
+fn ffmpeg_log() -> String {
+    std::fs::read_to_string(std::env::temp_dir().join("tuner-ffmpeg.log"))
+        .map(|s| {
+            let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
+            lines.iter().rev().take(4).rev().cloned().collect::<Vec<_>>().join("\n")
+        })
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 async fn login(
     app: tauri::AppHandle,
@@ -277,6 +288,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             proxy_base,
             transcode_ready,
+            ffmpeg_log,
             login,
             restore_session,
             saved_login,

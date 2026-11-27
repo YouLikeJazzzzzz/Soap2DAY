@@ -261,20 +261,29 @@ async fn transcode(
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|s| s.is_finite() && *s >= 0.0 && *s < 86_400.0);
 
+    // Read through our own relay rather than letting ffmpeg fetch the provider
+    // directly: the relay already sends the right user-agent and follows
+    // redirects, which many IPTV servers require (ffmpeg's own fetch gets
+    // rejected). This is a plain local http source for ffmpeg.
+    let input = proxied(&st.base, url.as_str());
+
+    // Keep ffmpeg's stderr in a log file for diagnosing playback failures.
+    let stderr = std::fs::File::create(std::env::temp_dir().join("tuner-ffmpeg.log"))
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null());
+
     let mut cmd = tokio::process::Command::new(ffmpeg);
     cmd.kill_on_drop(true)
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(stderr)
         .stdout(std::process::Stdio::piped())
         .arg("-hide_banner")
         .arg("-loglevel")
         .arg("error");
-    // Reconnect on dropped upstream connections (live/VOD over flaky http).
-    cmd.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]);
     if let Some(s) = start {
         cmd.arg("-ss").arg(format!("{s:.3}"));
     }
-    cmd.arg("-i").arg(url.as_str());
+    cmd.arg("-i").arg(&input);
     if full {
         cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"]);
     } else {

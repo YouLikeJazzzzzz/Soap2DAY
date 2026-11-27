@@ -754,6 +754,12 @@ function vodPlaybackFailed() {
   if (vod.stage === "audio" && transcodeReady) return startTranscode("full", vod.offset || resumeAt);
   clearTimeout(vodWatchdog);
   showError("This video couldn't be played in the app.");
+  // Surface ffmpeg's own error to help diagnose.
+  invoke<string>("ffmpeg_log")
+    .then((log) => {
+      if (log) $("p-error").insertAdjacentHTML("beforeend", `<br><br><span class="muted" style="font-size:12px;white-space:pre-wrap">${esc(log)}</span>`);
+    })
+    .catch(() => {});
 }
 
 /** Plays the stream through ffmpeg, starting at `atSeconds`. */
