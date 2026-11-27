@@ -19,6 +19,38 @@ struct AppState {
     http: reqwest::Client,
     proxy_base: String,
     account: Mutex<Option<Account>>,
+    has_ffmpeg: bool,
+}
+
+/// Finds an ffmpeg binary: an explicit override, then one bundled as a resource
+/// next to the app, then whatever is on PATH. Returns None if none runs.
+fn resolve_ffmpeg(app: &tauri::App) -> Option<String> {
+    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("TUNER_FFMPEG") {
+        candidates.push(p.into());
+    }
+    if let Ok(dir) = app.path().resource_dir() {
+        candidates.push(dir.join("resources").join("ffmpeg").join(exe));
+        candidates.push(dir.join("ffmpeg").join(exe));
+        candidates.push(dir.join(exe));
+    }
+    candidates.push(exe.into()); // PATH
+
+    for c in candidates {
+        let runs = std::process::Command::new(&c)
+            .arg("-version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if runs {
+            return Some(c.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 #[derive(Serialize)]
@@ -102,6 +134,12 @@ async fn do_login(state: &State<'_, AppState>, acc: Account) -> Result<LoginResu
 #[tauri::command]
 fn proxy_base(state: State<'_, AppState>) -> String {
     state.proxy_base.clone()
+}
+
+/// Whether in-app transcoding is available (ffmpeg was found at startup).
+#[tauri::command]
+fn transcode_ready(state: State<'_, AppState>) -> bool {
+    state.has_ffmpeg
 }
 
 #[tauri::command]
@@ -230,12 +268,15 @@ pub fn run() {
                 .user_agent("VLC/3.0.21 LibVLC/3.0.21")
                 .connect_timeout(Duration::from_secs(15))
                 .build()?;
-            let proxy_base = tauri::async_runtime::block_on(proxy::start(http.clone()))?;
-            app.manage(AppState { http, proxy_base, account: Mutex::new(None) });
+            let ffmpeg = resolve_ffmpeg(app);
+            let has_ffmpeg = ffmpeg.is_some();
+            let proxy_base = tauri::async_runtime::block_on(proxy::start(http.clone(), ffmpeg))?;
+            app.manage(AppState { http, proxy_base, account: Mutex::new(None), has_ffmpeg });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             proxy_base,
+            transcode_ready,
             login,
             restore_session,
             saved_login,

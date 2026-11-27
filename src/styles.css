@@ -105,6 +105,12 @@ input { font: inherit; }
 .p-actions { display: flex; gap: 8px; }
 .p-actions button:not(.close) { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; }
 #video { flex: 1; width: 100%; min-height: 0; background: #000; }
+.tbar { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: #000; color: var(--text); }
+.tbar button { background: none; border: 0; font-size: 18px; line-height: 1; padding: 4px; }
+.tbar .t-time { font-variant-numeric: tabular-nums; font-size: 13px; color: var(--muted); min-width: 48px; }
+.tbar .t-time:last-of-type { text-align: left; }
+.tbar .t-seek { flex: 1; accent-color: var(--accent); cursor: pointer; }
+.tbar .t-vol { width: 90px; accent-color: var(--accent); }
 .p-error { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 20px 24px; max-width: 460px; text-align: center; line-height: 1.5; }
 
 /* Account */

@@ -4,3 +4,6 @@ src-tauri/target/
 src-tauri/gen/
 *.apk
 .DS_Store
+# bundled ffmpeg binaries are fetched in CI, not committed
+src-tauri/resources/ffmpeg/ffmpeg
+src-tauri/resources/ffmpeg/ffmpeg.exe

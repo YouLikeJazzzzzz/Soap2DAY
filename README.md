@@ -10,10 +10,11 @@ Built with [Tauri 2](https://tauri.app): a Rust backend with an HTML/TypeScript 
 
 - Live TV by category, with now/next programme info and channel zapping (PageUp / PageDown)
 - Movies and series with posters, details, seasons and episodes
+- In-app playback of formats the system can't decode (MKV, AC3/DTS audio, HEVC) via bundled ffmpeg
 - Resume where you left off in movies and episodes
 - Favorites and search
 - Password stored in the OS keychain (macOS Keychain / Windows Credential Manager)
-- "Open in VLC" for any stream the built-in player can't handle
+- "Open in VLC" as a last-resort fallback
 
 ## Getting the installers
 
@@ -47,8 +48,8 @@ npm run tauri build   # produce an installer in src-tauri/target/release/bundle
 
 | Part | File |
 | --- | --- |
-| Xtream API calls, login, stream URLs, open in VLC | `src-tauri/src/lib.rs` |
-| Local stream relay (CORS, Range, HLS playlist rewriting) | `src-tauri/src/proxy.rs` |
+| Xtream API calls, login, stream URLs, ffmpeg resolution, open in VLC | `src-tauri/src/lib.rs` |
+| Local relay: CORS, Range, HLS rewriting, ffmpeg transcode endpoint | `src-tauri/src/proxy.rs` |
 | Saved login (keychain) | `src-tauri/src/store.rs` |
 | UI, player (hls.js / mpegts.js) | `src/main.ts`, `src/styles.css` |
 
@@ -58,5 +59,19 @@ can't load streams directly. The Rust side runs a small relay on `127.0.0.1`
 app's behalf.
 
 Live channels play as HLS (`.m3u8`) and fall back to MPEG-TS (`.ts`) if HLS
-fails. Movies play directly. Files in formats the system webview can't decode
-(commonly `.mkv` on macOS, or AC3/HEVC audio and video) need "Open in VLC".
+fails. Movies play directly in the webview when the format allows.
+
+**Transcoding.** When a movie or episode is in a format the system webview can't
+decode (MKV container, AC3/DTS audio, HEVC video), the app routes it through a
+bundled `ffmpeg` and repackages it on the fly into fragmented MP4. It first tries
+copying the video and only converting audio to AAC (cheap, no quality loss), and
+falls back to a full H.264 transcode only when the video codec itself is
+unsupported (heavier on CPU). While transcoding, seeking restarts ffmpeg at the
+new position, so scrubbing has a brief resync and uses the app's own seek bar
+rather than the native one. If ffmpeg is missing or can't play it, "Open in VLC"
+remains as a fallback.
+
+`ffmpeg` is fetched per-platform by the GitHub Actions build (`ffmpeg-static`)
+and bundled as an app resource. For a local `npm run tauri build`, the app uses
+`ffmpeg` from your `PATH` (or `$TUNER_FFMPEG`) if present. The prebuilt macOS
+`.dmg` is Apple Silicon (arm64); on an Intel Mac, build locally.

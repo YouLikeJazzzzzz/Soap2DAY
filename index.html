@@ -68,6 +68,17 @@
         </div>
       </div>
       <video id="video" controls autoplay></video>
+      <!-- Custom controls, shown only while transcoding (the native seek bar
+           can't scrub a live-muxed stream). -->
+      <div id="tbar" class="tbar hidden">
+        <button id="t-play" title="Play/Pause">⏸</button>
+        <span id="t-cur" class="t-time">0:00</span>
+        <input id="t-seek" class="t-seek" type="range" min="0" max="100" value="0" step="1" />
+        <span id="t-dur" class="t-time">0:00</span>
+        <button id="t-mute" title="Mute">🔊</button>
+        <input id="t-vol" class="t-vol" type="range" min="0" max="1" value="1" step="0.05" />
+        <button id="t-full" title="Fullscreen">⛶</button>
+      </div>
       <div id="p-error" class="p-error hidden"></div>
     </div>
 

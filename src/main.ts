@@ -33,7 +33,10 @@ const esc = (s: unknown) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
 let proxyBase = "";
+let transcodeReady = false;
 const proxied = (url: string) => `${proxyBase}/p?u=${encodeURIComponent(url)}`;
+const transcodeSrc = (url: string, mode: "audio" | "full", start: number) =>
+  `${proxyBase}/t?u=${encodeURIComponent(url)}&mode=${mode}&start=${Math.max(0, Math.floor(start))}`;
 const img = (url: unknown) => {
   const u = String(url ?? "").trim();
   return /^https?:\/\//i.test(u) ? proxied(u) : "";
@@ -136,6 +139,7 @@ const cache = new Map<string, Item[]>();
 
 async function startup() {
   proxyBase = await invoke<string>("proxy_base");
+  transcodeReady = await invoke<boolean>("transcode_ready").catch(() => false);
   try {
     const restored = await invoke<LoginResult | null>("restore_session");
     if (restored) return enterApp(restored);
@@ -442,8 +446,19 @@ async function showMovie(item: Item) {
       </div>
     </div>`);
   const movie: Item = { ...item, ext };
-  $("d-play").addEventListener("click", () => playVod(movie, item.name, saved));
-  $("d-restart")?.addEventListener("click", () => playVod(movie, item.name, 0));
+  const dur = durSecs(info.duration_secs, info.duration);
+  $("d-play").addEventListener("click", () => playVod(movie, item.name, saved, dur));
+  $("d-restart")?.addEventListener("click", () => playVod(movie, item.name, 0, dur));
+}
+
+/** Duration in seconds from an Xtream `duration_secs` number or `HH:MM:SS` string. */
+function durSecs(secs: unknown, hhmmss: unknown): number {
+  const n = Number(secs);
+  if (isFinite(n) && n > 0) return n;
+  const parts = String(hhmmss ?? "").split(":").map(Number);
+  if (parts.length === 3 && parts.every((p) => isFinite(p))) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2 && parts.every((p) => isFinite(p))) return parts[0] * 60 + parts[1];
+  return 0;
 }
 
 const fmtDur = (secs: number) => {
@@ -510,7 +525,8 @@ async function showSeries(item: Item) {
       b.addEventListener("click", () => {
         const e = eps.find((x) => String(x.id) === b.dataset.ep)!;
         const ep: Item = { kind: "series", id: String(e.id), name: e.title, icon: "", ext: e.container_extension || "mp4" };
-        playVod(ep, `${info.name || item.name} · S${s}E${e.episode_num}`, store.get<number>(posKey("series", ep.id), 0));
+        const epDur = durSecs(e.info?.duration_secs, e.info?.duration);
+        playVod(ep, `${info.name || item.name} · S${s}E${e.episode_num}`, store.get<number>(posKey("series", ep.id), 0), epDur);
       }),
     );
   };
@@ -535,7 +551,9 @@ let liveList: Item[] = [];
 let resumeKey = "";
 let epgTimer = 0;
 
-function stopPlayback() {
+/** Tears down the media element and any hls/ts engine, without touching state. */
+function stopMediaOnly() {
+  mediaSwitching = true;
   hls?.destroy();
   hls = null;
   if (ts) {
@@ -551,9 +569,23 @@ function stopPlayback() {
   }
   video.removeAttribute("src");
   video.load();
+}
+
+function stopPlayback() {
+  stopMediaOnly();
   clearInterval(epgTimer);
   resumeKey = "";
   currentUpstream = "";
+  vod = null;
+  $("tbar").classList.add("hidden");
+}
+
+/** Shows native controls for direct/live playback, or the custom strip (with a
+ *  working seek bar) while transcoding. */
+function setNativeControls(native: boolean) {
+  video.controls = native;
+  $("tbar").classList.toggle("hidden", native);
+  if (!native) updateTbar();
 }
 
 function openPlayer(title: string) {
@@ -561,6 +593,8 @@ function openPlayer(title: string) {
   $("p-title").textContent = title;
   $("p-epg").textContent = "";
   hideError();
+  video.controls = true;
+  $("tbar").classList.add("hidden");
   $("player").classList.remove("hidden");
 }
 
@@ -577,9 +611,13 @@ function showError(msg: string) {
 }
 const hideError = () => $("p-error").classList.add("hidden");
 
+let mediaSwitching = false;
+
 video.addEventListener("error", () => {
+  if (mediaSwitching) return; // error from tearing down the previous source
   if (hls || ts) return; // those report their own errors
   if (!currentUpstream) return;
+  if (vod) return vodPlaybackFailed(); // escalate: direct -> transcode -> VLC
   showError("This video's format isn't supported by the built-in player.");
 });
 video.addEventListener("playing", hideError);
@@ -666,22 +704,71 @@ async function loadEpg(streamId: string) {
   }
 }
 
-function playVod(item: Item, title: string, startAt: number) {
+/** Active video-on-demand playback. `offset` is the absolute second the current
+ *  media source starts at (0 for direct play; the seek point when transcoding). */
+interface Vod {
+  upstream: string;
+  durationSecs: number;
+  startAt: number;
+  stage: "direct" | "audio" | "full";
+  offset: number;
+}
+let vod: Vod | null = null;
+
+function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
   openPlayer(title);
   stopPlayback();
+  resumeKey = posKey(item.kind, item.id);
   invoke<string>("stream_url", { kind: item.kind, id: item.id, ext: item.ext }).then((url) => {
     currentUpstream = url;
-    resumeKey = posKey(item.kind, item.id);
+    vod = { upstream: url, durationSecs, startAt, stage: "direct", offset: 0 };
+    // Try the webview's own decoder first; vodPlaybackFailed() escalates on error.
+    setNativeControls(true);
     video.src = proxied(url);
     if (startAt > 0) video.addEventListener("loadedmetadata", () => (video.currentTime = startAt), { once: true });
     video.play().catch(() => {});
   });
 }
 
+/** Called when the current VOD source errors: step to the next playback method. */
+function vodPlaybackFailed() {
+  if (!vod) return;
+  const resumeAt = currentVodTime() || vod.startAt;
+  if (vod.stage === "direct" && transcodeReady) return startTranscode("audio", resumeAt);
+  if (vod.stage === "audio" && transcodeReady) return startTranscode("full", vod.offset || resumeAt);
+  // Nothing left to try.
+  showError("This video couldn't be played in the app.");
+}
+
+/** Plays the stream through ffmpeg, starting at `atSeconds`. */
+function startTranscode(mode: "audio" | "full", atSeconds: number) {
+  if (!vod) return;
+  vod.stage = mode;
+  vod.offset = Math.max(0, Math.floor(atSeconds));
+  hideError();
+  stopMediaOnly();
+  setNativeControls(false);
+  video.src = transcodeSrc(vod.upstream, mode, vod.offset);
+  video.play().catch(() => {});
+  updateTbar();
+}
+
+/** Absolute position in the movie, accounting for the transcode offset. */
+function currentVodTime(): number {
+  if (!vod) return 0;
+  const base = vod.stage === "direct" ? 0 : vod.offset;
+  return base + (isFinite(video.currentTime) ? video.currentTime : 0);
+}
+
 function saveResume() {
-  if (!resumeKey || !video.duration || !isFinite(video.duration)) return;
-  const t = video.currentTime;
-  if (t < 30 || t > video.duration * 0.95) store.set(resumeKey, 0);
+  if (!resumeKey) return;
+  const t = currentVodTime();
+  const dur = vod?.durationSecs || (isFinite(video.duration) ? video.duration : 0);
+  if (!dur) {
+    if (t >= 30) store.set(resumeKey, Math.floor(t));
+    return;
+  }
+  if (t < 30 || t > dur * 0.95) store.set(resumeKey, 0);
   else store.set(resumeKey, Math.floor(t));
 }
 
@@ -693,6 +780,59 @@ video.addEventListener("timeupdate", () => {
   }
 });
 video.addEventListener("ended", () => resumeKey && store.set(resumeKey, 0));
+
+// ---------- Custom controls (transcode mode) ----------
+
+let seeking = false;
+
+function updateTbar() {
+  if (!vod || $("tbar").classList.contains("hidden")) return;
+  const cur = currentVodTime();
+  const dur = vod.durationSecs;
+  $("t-cur").textContent = fmtDur(cur);
+  $("t-dur").textContent = dur ? fmtDur(dur) : "live";
+  const seek = $<HTMLInputElement>("t-seek");
+  if (dur && !seeking) {
+    seek.max = String(Math.floor(dur));
+    seek.value = String(Math.floor(cur));
+  }
+  $("t-play").textContent = video.paused ? "▶" : "⏸";
+}
+
+$("t-play").addEventListener("click", () => {
+  if (video.paused) video.play().catch(() => {});
+  else video.pause();
+});
+video.addEventListener("play", updateTbar);
+video.addEventListener("pause", updateTbar);
+video.addEventListener("timeupdate", updateTbar);
+
+$<HTMLInputElement>("t-seek").addEventListener("input", () => {
+  seeking = true;
+  if (vod) $("t-cur").textContent = fmtDur(Number($<HTMLInputElement>("t-seek").value));
+});
+$<HTMLInputElement>("t-seek").addEventListener("change", () => {
+  seeking = false;
+  if (!vod) return;
+  const target = Number($<HTMLInputElement>("t-seek").value);
+  // Restart the transcode at the chosen point (ffmpeg -ss).
+  startTranscode(vod.stage === "direct" ? "audio" : vod.stage, target);
+});
+
+$("t-mute").addEventListener("click", () => {
+  video.muted = !video.muted;
+  $("t-mute").textContent = video.muted ? "🔇" : "🔊";
+  $<HTMLInputElement>("t-vol").value = String(video.muted ? 0 : video.volume);
+});
+$<HTMLInputElement>("t-vol").addEventListener("input", () => {
+  video.muted = false;
+  video.volume = Number($<HTMLInputElement>("t-vol").value);
+  $("t-mute").textContent = video.volume === 0 ? "🔇" : "🔊";
+});
+$("t-full").addEventListener("click", () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else $("player").requestFullscreen().catch(() => {});
+});
 
 // ---------- Overlay controls & keyboard ----------
 
@@ -731,6 +871,7 @@ $("details").addEventListener("click", (ev) => {
 
 // Movies and episodes don't zap.
 video.addEventListener("loadstart", () => {
+  mediaSwitching = false;
   if (resumeKey) liveIndex = -1;
 });
 

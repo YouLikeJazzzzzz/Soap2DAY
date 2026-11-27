@@ -15,26 +15,34 @@ use axum::{
     routing::get,
     Router,
 };
+use bytes::Bytes;
+use futures_core::Stream;
 use reqwest::Url;
 use std::collections::HashMap;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio_util::io::ReaderStream;
 
 #[derive(Clone)]
 struct ProxyState {
     token: String,
     base: String,
     client: reqwest::Client,
+    /// Path to an ffmpeg binary, if one is available for in-app transcoding.
+    ffmpeg: Option<String>,
 }
 
 /// Starts the relay and returns its base URL, e.g. `http://127.0.0.1:51234/<token>`.
-pub async fn start(client: reqwest::Client) -> std::io::Result<String> {
+pub async fn start(client: reqwest::Client, ffmpeg: Option<String>) -> std::io::Result<String> {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let base = format!("http://127.0.0.1:{port}/{token}");
 
-    let state = ProxyState { token, base: base.clone(), client };
+    let state = ProxyState { token, base: base.clone(), client, ffmpeg };
     let app = Router::new()
         .route("/{token}/p", get(relay).options(preflight))
+        .route("/{token}/t", get(transcode).options(preflight))
         .with_state(state);
 
     tokio::spawn(async move {
@@ -48,6 +56,12 @@ pub async fn start(client: reqwest::Client) -> std::io::Result<String> {
 pub fn proxied(base: &str, upstream: &str) -> String {
     let encoded: String = url::form_urlencoded::byte_serialize(upstream.as_bytes()).collect();
     format!("{base}/p?u={encoded}")
+}
+
+#[cfg(test)]
+pub fn transcoded(base: &str, upstream: &str, mode: &str, start: f64) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(upstream.as_bytes()).collect();
+    format!("{base}/t?u={encoded}&mode={mode}&start={start}")
 }
 
 fn cors(mut res: Response) -> Response {
@@ -193,6 +207,108 @@ fn rewrite_uri_attrs(line: &str, resolve: &dyn Fn(&str) -> String) -> String {
     out
 }
 
+// ---------- In-app transcoding ----------
+
+/// Streams ffmpeg's stdout, and kills the process when the client disconnects
+/// (e.g. the viewer seeks, which cancels this request and starts a new one).
+struct ProcStream {
+    child: tokio::process::Child,
+    inner: ReaderStream<tokio::process::ChildStdout>,
+}
+
+impl Stream for ProcStream {
+    type Item = std::io::Result<Bytes>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+impl Drop for ProcStream {
+    fn drop(&mut self) {
+        // Best-effort: stop ffmpeg so it doesn't keep pulling the upstream.
+        let _ = self.child.start_kill();
+    }
+}
+
+/// Repackages a stream into fragmented MP4 the webview can play.
+///
+/// `mode=audio` copies the video untouched and only re-encodes audio to AAC
+/// (cheap; fixes MKV / AC3 / DTS). `mode=full` also re-encodes the video to
+/// H.264 (heavier; for HEVC and other unsupported video). `start` seeks, by
+/// restarting ffmpeg at that offset in seconds.
+async fn transcode(
+    State(st): State<ProxyState>,
+    Path(token): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if token != st.token {
+        return fail(StatusCode::FORBIDDEN, "bad token");
+    }
+    let Some(ffmpeg) = st.ffmpeg.as_ref() else {
+        return fail(StatusCode::NOT_IMPLEMENTED, "no ffmpeg");
+    };
+    let Some(raw) = q.get("u") else {
+        return fail(StatusCode::BAD_REQUEST, "missing u");
+    };
+    let url = match Url::parse(raw) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+        _ => return fail(StatusCode::BAD_REQUEST, "bad url"),
+    };
+    let full = q.get("mode").map(|m| m == "full").unwrap_or(false);
+    // Clamp the seek offset to something sane.
+    let start = q
+        .get("start")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0 && *s < 86_400.0);
+
+    let mut cmd = tokio::process::Command::new(ffmpeg);
+    cmd.kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error");
+    // Reconnect on dropped upstream connections (live/VOD over flaky http).
+    cmd.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]);
+    if let Some(s) = start {
+        cmd.arg("-ss").arg(format!("{s:.3}"));
+    }
+    cmd.arg("-i").arg(url.as_str());
+    if full {
+        cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"]);
+    } else {
+        cmd.args(["-c:v", "copy"]);
+    }
+    cmd.args(["-c:a", "aac", "-ac", "2", "-b:a", "192k"]);
+    // Fragmented MP4 so playback can start before the whole file is produced.
+    cmd.args([
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof",
+        "-f",
+        "mp4",
+        "pipe:1",
+    ]);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, format!("ffmpeg: {e}")),
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "no ffmpeg stdout");
+    };
+    let stream = ProcStream { child, inner: ReaderStream::new(stdout) };
+
+    let mut res = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .unwrap();
+    res = cors(res);
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,7 +352,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(l, upstream).await.unwrap() });
 
         let client = reqwest::Client::new();
-        let base = start(client.clone()).await.unwrap();
+        let base = start(client.clone(), None).await.unwrap();
 
         // Playlist: segment URL is rewritten to go back through the relay.
         let res = client.get(proxied(&base, &format!("{up}/live/u/p/1.m3u8"))).send().await.unwrap();
@@ -259,5 +375,76 @@ mod tests {
         let bad = base.rsplit_once('/').unwrap().0.to_string() + "/nope";
         let res = client.get(proxied(&bad, &format!("{up}/movie/u/p/2.mp4"))).send().await.unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Serves a real MKV (H.264 + AC3) and checks the transcode endpoint turns it
+    /// into a playable fragmented MP4. Skips if ffmpeg/ffprobe aren't installed.
+    #[tokio::test]
+    async fn transcodes_mkv_to_playable_mp4() {
+        if which("ffmpeg").is_none() || which("ffprobe").is_none() {
+            eprintln!("skipping: ffmpeg/ffprobe not found");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tuner-xc-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mkv = dir.join("s.mkv");
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                   "testsrc=duration=4:size=320x180:rate=25", "-f", "lavfi", "-i",
+                   "sine=frequency=440:duration=4", "-c:v", "libx264", "-c:a", "ac3",
+                   "-t", "4", "-y"])
+            .arg(&mkv)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "failed to make test mkv");
+
+        async fn serve_mkv(State(p): State<std::path::PathBuf>) -> Response {
+            let bytes = tokio::fs::read(&p).await.unwrap();
+            ([(header::CONTENT_TYPE, "video/x-matroska")], bytes).into_response()
+        }
+        let app = Router::new().route("/s.mkv", get(serve_mkv)).with_state(mkv.clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        let base = start(client.clone(), Some("ffmpeg".into())).await.unwrap();
+
+        let out = dir.join("out.mp4");
+        let bytes = client
+            .get(transcoded(&base, &format!("{up}/s.mkv"), "audio", 0.0))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert!(bytes.len() > 1000, "transcode produced too little: {}", bytes.len());
+        std::fs::write(&out, &bytes).unwrap();
+
+        // ffprobe must see H.264 video + AAC audio in the result.
+        let probe = std::process::Command::new("ffprobe")
+            .args(["-hide_banner", "-loglevel", "error", "-show_entries",
+                   "stream=codec_name", "-of", "csv=p=0"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let codecs = String::from_utf8_lossy(&probe.stdout);
+        assert!(codecs.contains("h264"), "no h264 in output: {codecs}");
+        assert!(codecs.contains("aac"), "no aac in output: {codecs}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn which(bin: &str) -> Option<()> {
+        std::process::Command::new(bin)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()
+            .filter(|s| s.success())
+            .map(|_| ())
     }
 }

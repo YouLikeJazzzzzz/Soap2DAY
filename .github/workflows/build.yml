@@ -13,9 +13,9 @@ jobs:
         include:
           - name: macOS
             os: macos-latest
-            args: --target universal-apple-darwin
-            targets: aarch64-apple-darwin,x86_64-apple-darwin
-            bundles: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            args: --target aarch64-apple-darwin
+            targets: aarch64-apple-darwin
+            bundles: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - name: Windows
             os: windows-latest
             args: ""
@@ -43,6 +43,14 @@ jobs:
           workspaces: src-tauri
 
       - run: npm ci
+
+      # Fetch a static ffmpeg so in-app transcoding works without a system install.
+      - name: Bundle ffmpeg
+        shell: bash
+        run: |
+          npm i ffmpeg-static@5.2.0 --no-save
+          node -e "const p=require('ffmpeg-static'),fs=require('fs'),P=require('path');const d='src-tauri/resources/ffmpeg';fs.mkdirSync(d,{recursive:true});const dst=P.join(d,process.platform==='win32'?'ffmpeg.exe':'ffmpeg');fs.copyFileSync(p,dst);console.log('ffmpeg ->',dst)"
+          if [ "$RUNNER_OS" != "Windows" ]; then chmod +x src-tauri/resources/ffmpeg/ffmpeg; fi
 
       - run: npx tauri build ${{ matrix.args }}
 
