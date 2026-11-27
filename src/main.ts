@@ -35,8 +35,6 @@ const esc = (s: unknown) =>
 let proxyBase = "";
 let transcodeReady = false;
 const proxied = (url: string) => `${proxyBase}/p?u=${encodeURIComponent(url)}`;
-const transcodeSrc = (url: string, mode: "audio" | "full", start: number) =>
-  `${proxyBase}/t?u=${encodeURIComponent(url)}&mode=${mode}&start=${Math.max(0, Math.floor(start))}`;
 const img = (url: unknown) => {
   const u = String(url ?? "").trim();
   return /^https?:\/\//i.test(u) ? proxied(u) : "";
@@ -577,6 +575,8 @@ function stopPlayback() {
   clearTimeout(vodWatchdog);
   vodWatchdog = 0;
   escalating = false;
+  // Tell the backend to kill any ffmpeg HLS session so it stops transcoding.
+  if (proxyBase) fetch(`${proxyBase}/hlsstop`).catch(() => {});
   resumeKey = "";
   currentUpstream = "";
   vod = null;
@@ -747,11 +747,17 @@ function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
 }
 
 /** Steps to the next playback method: direct -> audio transcode -> full -> give up. */
-function vodPlaybackFailed() {
+function vodPlaybackFailed(): void {
   if (!vod || escalating) return;
   const resumeAt = currentVodTime() || vod.startAt;
-  if (vod.stage === "direct" && transcodeReady) return startTranscode("audio", resumeAt);
-  if (vod.stage === "audio" && transcodeReady) return startTranscode("full", vod.offset || resumeAt);
+  if (vod.stage === "direct" && transcodeReady) {
+    void startTranscode("audio", resumeAt);
+    return;
+  }
+  if (vod.stage === "audio" && transcodeReady) {
+    void startTranscode("full", vod.offset || resumeAt);
+    return;
+  }
   clearTimeout(vodWatchdog);
   showError("This video couldn't be played in the app.");
   // Surface ffmpeg's own error to help diagnose.
@@ -762,20 +768,52 @@ function vodPlaybackFailed() {
     .catch(() => {});
 }
 
-/** Plays the stream through ffmpeg, starting at `atSeconds`. */
-function startTranscode(mode: "audio" | "full", atSeconds: number) {
+/** Plays the stream through ffmpeg as HLS (works in WKWebView, unlike a piped
+ *  MP4), starting at `atSeconds`. */
+async function startTranscode(mode: "audio" | "full", atSeconds: number): Promise<void> {
   if (!vod) return;
+  const upstream = vod.upstream;
   vod.stage = mode;
   vod.offset = Math.max(0, Math.floor(atSeconds));
   escalating = true; // cleared on loadstart of the new source
   hideError();
   stopMediaOnly();
   setNativeControls(false);
-  video.src = transcodeSrc(vod.upstream, mode, vod.offset);
-  video.play().catch(() => {});
   updateTbar();
-  // Transcoding takes a moment to produce the first frames; allow more time.
-  armWatchdog(mode === "audio" ? 12000 : 18000);
+  // Transcoding takes a moment to produce the first segment; allow time.
+  armWatchdog(mode === "audio" ? 16000 : 22000);
+
+  // Ask the backend to start the ffmpeg HLS session, then play its playlist.
+  let playlist: string;
+  try {
+    const q = `u=${encodeURIComponent(upstream)}&mode=${mode}&start=${vod.offset}`;
+    const res = await fetch(`${proxyBase}/hlsstart?${q}`);
+    if (!res.ok) throw new Error(`hlsstart ${res.status}`);
+    const id = (await res.text()).trim();
+    playlist = `${proxyBase}/hls/${id}/index.m3u8`;
+  } catch {
+    return vodPlaybackFailed();
+  }
+  if (!vod || vod.stage !== mode) return; // superseded while awaiting
+
+  if (Hls.isSupported()) {
+    hls = new Hls({
+      manifestLoadingMaxRetry: 12,
+      manifestLoadingRetryDelay: 600,
+      levelLoadingMaxRetry: 12,
+      fragLoadingMaxRetry: 12,
+    });
+    hls.on(Hls.Events.ERROR, (_e, data) => {
+      if (data.fatal) vodPlaybackFailed();
+    });
+    hls.loadSource(playlist);
+    hls.attachMedia(video);
+    video.play().catch(() => {});
+  } else {
+    // Safari can play HLS natively.
+    video.src = playlist;
+    video.play().catch(() => {});
+  }
 }
 
 /** Absolute position in the movie, accounting for the transcode offset. */

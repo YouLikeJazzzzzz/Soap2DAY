@@ -15,13 +15,10 @@ use axum::{
     routing::get,
     Router,
 };
-use bytes::Bytes;
-use futures_core::Stream;
 use reqwest::Url;
 use std::collections::HashMap;
-use std::pin::Pin;
-use std::task::{Context, Poll};
-use tokio_util::io::ReaderStream;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 struct ProxyState {
@@ -30,6 +27,22 @@ struct ProxyState {
     client: reqwest::Client,
     /// Path to an ffmpeg binary, if one is available for in-app transcoding.
     ffmpeg: Option<String>,
+    /// The one live transcode session (the app plays one thing at a time).
+    hls: Arc<Mutex<Option<HlsSession>>>,
+}
+
+/// A running ffmpeg producing an HLS playlist + segments in its own temp dir.
+struct HlsSession {
+    id: String,
+    dir: PathBuf,
+    child: tokio::process::Child,
+}
+
+impl Drop for HlsSession {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 /// Starts the relay and returns its base URL, e.g. `http://127.0.0.1:51234/<token>`.
@@ -39,10 +52,18 @@ pub async fn start(client: reqwest::Client, ffmpeg: Option<String>) -> std::io::
     let port = listener.local_addr()?.port();
     let base = format!("http://127.0.0.1:{port}/{token}");
 
-    let state = ProxyState { token, base: base.clone(), client, ffmpeg };
+    let state = ProxyState {
+        token,
+        base: base.clone(),
+        client,
+        ffmpeg,
+        hls: Arc::new(Mutex::new(None)),
+    };
     let app = Router::new()
         .route("/{token}/p", get(relay).options(preflight))
-        .route("/{token}/t", get(transcode).options(preflight))
+        .route("/{token}/hlsstart", get(hls_start).options(preflight))
+        .route("/{token}/hlsstop", get(hls_stop).options(preflight))
+        .route("/{token}/hls/{id}/{file}", get(hls_file).options(preflight))
         .with_state(state);
 
     tokio::spawn(async move {
@@ -56,12 +77,6 @@ pub async fn start(client: reqwest::Client, ffmpeg: Option<String>) -> std::io::
 pub fn proxied(base: &str, upstream: &str) -> String {
     let encoded: String = url::form_urlencoded::byte_serialize(upstream.as_bytes()).collect();
     format!("{base}/p?u={encoded}")
-}
-
-#[cfg(test)]
-pub fn transcoded(base: &str, upstream: &str, mode: &str, start: f64) -> String {
-    let encoded: String = url::form_urlencoded::byte_serialize(upstream.as_bytes()).collect();
-    format!("{base}/t?u={encoded}&mode={mode}&start={start}")
 }
 
 fn cors(mut res: Response) -> Response {
@@ -207,36 +222,20 @@ fn rewrite_uri_attrs(line: &str, resolve: &dyn Fn(&str) -> String) -> String {
     out
 }
 
-// ---------- In-app transcoding ----------
+// ---------- In-app transcoding (HLS) ----------
+//
+// The webview (WKWebView on macOS especially) won't play a streamed fragmented
+// MP4 from a pipe, but it plays HLS reliably via hls.js — the same path live TV
+// uses. So ffmpeg writes an HLS playlist + segments into a temp dir, and the
+// relay serves them. The app plays one thing at a time, so there's a single
+// session slot; starting a new one tears down the old ffmpeg and its files.
 
-/// Streams ffmpeg's stdout, and kills the process when the client disconnects
-/// (e.g. the viewer seeks, which cancels this request and starts a new one).
-struct ProcStream {
-    child: tokio::process::Child,
-    inner: ReaderStream<tokio::process::ChildStdout>,
-}
-
-impl Stream for ProcStream {
-    type Item = std::io::Result<Bytes>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner).poll_next(cx)
-    }
-}
-
-impl Drop for ProcStream {
-    fn drop(&mut self) {
-        // Best-effort: stop ffmpeg so it doesn't keep pulling the upstream.
-        let _ = self.child.start_kill();
-    }
-}
-
-/// Repackages a stream into fragmented MP4 the webview can play.
+/// Starts an ffmpeg HLS transcode and returns the session id (plain text).
 ///
-/// `mode=audio` copies the video untouched and only re-encodes audio to AAC
-/// (cheap; fixes MKV / AC3 / DTS). `mode=full` also re-encodes the video to
-/// H.264 (heavier; for HEVC and other unsupported video). `start` seeks, by
-/// restarting ffmpeg at that offset in seconds.
-async fn transcode(
+/// `mode=audio` copies the video and only re-encodes audio to AAC (cheap; fixes
+/// MKV / AC3 / DTS). `mode=full` also re-encodes video to H.264 (for HEVC etc.).
+/// `start` seeks by starting ffmpeg at that offset in seconds.
+async fn hls_start(
     State(st): State<ProxyState>,
     Path(token): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -255,19 +254,20 @@ async fn transcode(
         _ => return fail(StatusCode::BAD_REQUEST, "bad url"),
     };
     let full = q.get("mode").map(|m| m == "full").unwrap_or(false);
-    // Clamp the seek offset to something sane.
     let start = q
         .get("start")
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|s| s.is_finite() && *s >= 0.0 && *s < 86_400.0);
 
-    // Read through our own relay rather than letting ffmpeg fetch the provider
-    // directly: the relay already sends the right user-agent and follows
-    // redirects, which many IPTV servers require (ffmpeg's own fetch gets
-    // rejected). This is a plain local http source for ffmpeg.
-    let input = proxied(&st.base, url.as_str());
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let dir = std::env::temp_dir().join(format!("tuner-hls-{id}"));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "mkdir failed");
+    }
 
-    // Keep ffmpeg's stderr in a log file for diagnosing playback failures.
+    // Feed ffmpeg from our relay, not the provider directly (right user-agent,
+    // follows redirects, handles TLS).
+    let input = proxied(&st.base, url.as_str());
     let stderr = std::fs::File::create(std::env::temp_dir().join("tuner-ffmpeg.log"))
         .map(std::process::Stdio::from)
         .unwrap_or_else(|_| std::process::Stdio::null());
@@ -276,46 +276,85 @@ async fn transcode(
     cmd.kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stderr(stderr)
-        .stdout(std::process::Stdio::piped())
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("error");
+        .stdout(std::process::Stdio::null())
+        .args(["-hide_banner", "-loglevel", "error"]);
     if let Some(s) = start {
         cmd.arg("-ss").arg(format!("{s:.3}"));
     }
     cmd.arg("-i").arg(&input);
     if full {
-        cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"]);
+        cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-g", "48", "-sc_threshold", "0"]);
     } else {
         cmd.args(["-c:v", "copy"]);
     }
     cmd.args(["-c:a", "aac", "-ac", "2", "-b:a", "192k"]);
-    // Fragmented MP4 so playback can start before the whole file is produced.
     cmd.args([
-        "-movflags",
-        "frag_keyframe+empty_moov+default_base_moof",
-        "-f",
-        "mp4",
-        "pipe:1",
+        "-f", "hls",
+        "-hls_time", "4",
+        "-hls_list_size", "0",
+        "-hls_flags", "independent_segments+temp_file",
+        "-hls_segment_type", "mpegts",
     ]);
+    cmd.arg("-hls_segment_filename").arg(dir.join("s%05d.ts"));
+    cmd.arg(dir.join("index.m3u8"));
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, format!("ffmpeg: {e}")),
     };
-    let Some(stdout) = child.stdout.take() else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "no ffmpeg stdout");
-    };
-    let stream = ProcStream { child, inner: ReaderStream::new(stdout) };
 
-    let mut res = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "video/mp4")
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from_stream(stream))
-        .unwrap();
+    // Install as the single active session; dropping the old one kills it and
+    // removes its files.
+    *st.hls.lock().unwrap() = Some(HlsSession { id: id.clone(), dir, child });
+
+    cors((StatusCode::OK, id).into_response())
+}
+
+/// Serves a file (playlist or segment) from the active HLS session's temp dir.
+async fn hls_file(State(st): State<ProxyState>, Path((token, id, file)): Path<(String, String, String)>) -> Response {
+    if token != st.token {
+        return fail(StatusCode::FORBIDDEN, "bad token");
+    }
+    // Only hex ids and simple segment/playlist names — no path traversal.
+    if !id.chars().all(|c| c.is_ascii_hexdigit())
+        || !file.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+        || file.contains("..")
+    {
+        return fail(StatusCode::BAD_REQUEST, "bad path");
+    }
+    // Resolve the dir from the active session (so stale ids can't be read).
+    let dir = {
+        let guard = st.hls.lock().unwrap();
+        match guard.as_ref() {
+            Some(s) if s.id == id => s.dir.clone(),
+            _ => return fail(StatusCode::NOT_FOUND, "no session"),
+        }
+    };
+    let path = dir.join(&file);
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(b) => b,
+        Err(_) => return fail(StatusCode::NOT_FOUND, "not ready"), // hls.js retries
+    };
+    let ct = if file.ends_with(".m3u8") {
+        "application/vnd.apple.mpegurl"
+    } else if file.ends_with(".ts") {
+        "video/mp2t"
+    } else {
+        "application/octet-stream"
+    };
+    let mut res = ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-store")], bytes).into_response();
     res = cors(res);
     res
+}
+
+/// Stops and cleans up the active HLS session (called when the player closes),
+/// so a lingering ffmpeg doesn't keep transcoding after playback stops.
+async fn hls_stop(State(st): State<ProxyState>, Path(token): Path<String>) -> Response {
+    if token != st.token {
+        return fail(StatusCode::FORBIDDEN, "bad token");
+    }
+    *st.hls.lock().unwrap() = None;
+    cors(StatusCode::NO_CONTENT.into_response())
 }
 
 #[cfg(test)]
@@ -386,12 +425,12 @@ mod tests {
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
     }
 
-    /// Serves a real MKV (H.264 + AC3) and checks the transcode endpoint turns it
-    /// into a playable fragmented MP4. Skips if ffmpeg/ffprobe aren't installed.
+    /// Serves a real MKV (H.264 + AC3) and checks the HLS transcode produces a
+    /// valid playlist and a playable segment. Skips if ffmpeg isn't installed.
     #[tokio::test]
-    async fn transcodes_mkv_to_playable_mp4() {
-        if which("ffmpeg").is_none() || which("ffprobe").is_none() {
-            eprintln!("skipping: ffmpeg/ffprobe not found");
+    async fn transcodes_mkv_to_hls() {
+        if which("ffmpeg").is_none() {
+            eprintln!("skipping: ffmpeg not found");
             return;
         }
         let dir = std::env::temp_dir().join(format!("tuner-xc-{}", uuid::Uuid::new_v4().simple()));
@@ -399,9 +438,9 @@ mod tests {
         let mkv = dir.join("s.mkv");
         let ok = std::process::Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-                   "testsrc=duration=4:size=320x180:rate=25", "-f", "lavfi", "-i",
-                   "sine=frequency=440:duration=4", "-c:v", "libx264", "-c:a", "ac3",
-                   "-t", "4", "-y"])
+                   "testsrc=duration=6:size=320x180:rate=25", "-f", "lavfi", "-i",
+                   "sine=frequency=440:duration=6", "-c:v", "libx264", "-c:a", "ac3",
+                   "-t", "6", "-y"])
             .arg(&mkv)
             .status()
             .unwrap()
@@ -420,28 +459,40 @@ mod tests {
         let client = reqwest::Client::new();
         let base = start(client.clone(), Some("ffmpeg".into())).await.unwrap();
 
-        let out = dir.join("out.mp4");
-        let bytes = client
-            .get(transcoded(&base, &format!("{up}/s.mkv"), "audio", 0.0))
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        assert!(bytes.len() > 1000, "transcode produced too little: {}", bytes.len());
-        std::fs::write(&out, &bytes).unwrap();
+        // Start the HLS session.
+        let enc: String = url::form_urlencoded::byte_serialize(format!("{up}/s.mkv").as_bytes()).collect();
+        let res = client.get(format!("{base}/hlsstart?u={enc}&mode=audio&start=0")).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let id = res.text().await.unwrap();
+        assert!(!id.is_empty());
 
-        // ffprobe must see H.264 video + AAC audio in the result.
-        let probe = std::process::Command::new("ffprobe")
-            .args(["-hide_banner", "-loglevel", "error", "-show_entries",
-                   "stream=codec_name", "-of", "csv=p=0"])
-            .arg(&out)
-            .output()
-            .unwrap();
-        let codecs = String::from_utf8_lossy(&probe.stdout);
-        assert!(codecs.contains("h264"), "no h264 in output: {codecs}");
-        assert!(codecs.contains("aac"), "no aac in output: {codecs}");
+        // Poll the playlist until ffmpeg has written it and a segment.
+        let playlist_url = format!("{base}/hls/{id}/index.m3u8");
+        let mut playlist = String::new();
+        for _ in 0..60 {
+            if let Ok(r) = client.get(&playlist_url).send().await {
+                if r.status() == StatusCode::OK {
+                    let t = r.text().await.unwrap();
+                    if t.contains(".ts") {
+                        playlist = t;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        assert!(playlist.contains("#EXTM3U"), "no playlist: {playlist:?}");
+        assert!(playlist.contains(".ts"), "no segments listed: {playlist}");
+
+        // The first segment must be fetchable and non-trivial.
+        let seg_name = playlist.lines().find(|l| l.ends_with(".ts")).unwrap();
+        let seg = client.get(format!("{base}/hls/{id}/{seg_name}")).send().await.unwrap();
+        assert_eq!(seg.status(), StatusCode::OK);
+        assert!(seg.bytes().await.unwrap().len() > 1000, "segment too small");
+
+        // Path traversal is rejected.
+        let bad = client.get(format!("{base}/hls/{id}/..%2f..%2fetc")).send().await.unwrap();
+        assert_ne!(bad.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
