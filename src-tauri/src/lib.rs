@@ -10,6 +10,8 @@ use tauri::{Manager, State};
 
 #[derive(Clone)]
 struct Account {
+    id: String,
+    name: String,
     server: String,
     username: String,
     password: String,
@@ -18,7 +20,8 @@ struct Account {
 struct AppState {
     http: reqwest::Client,
     proxy_base: String,
-    account: Mutex<Option<Account>>,
+    /// Signed-in sources; index 0 is the primary account.
+    accounts: Mutex<Vec<Account>>,
     has_ffmpeg: bool,
     /// Human-readable report of the ffmpeg search, for diagnostics.
     ffmpeg_report: String,
@@ -67,10 +70,20 @@ fn resolve_ffmpeg(app: &tauri::App) -> (Option<String>, String) {
 
 #[derive(Serialize)]
 struct LoginResult {
+    id: String,
+    name: String,
     server: String,
     username: String,
     /// Raw `user_info` + `server_info` from the provider.
     info: Value,
+}
+
+#[derive(Serialize)]
+struct SourceInfo {
+    id: String,
+    name: String,
+    server: String,
+    username: String,
 }
 
 /// Accepts "host:port", "http://host:port/" or a full player_api.php URL.
@@ -119,17 +132,18 @@ async fn api_call(
     serde_json::from_str(&text).map_err(|_| "The server sent a response that isn't valid JSON".to_string())
 }
 
-fn current(state: &State<'_, AppState>) -> Result<Account, String> {
-    state
-        .account
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| "Not signed in".to_string())
+/// The account for a given source id, or the primary when `source` is None.
+fn find(state: &State<'_, AppState>, source: Option<&str>) -> Result<Account, String> {
+    let list = state.accounts.lock().unwrap();
+    match source {
+        Some(id) => list.iter().find(|a| a.id == id).cloned().ok_or_else(|| "Unknown source".to_string()),
+        None => list.first().cloned().ok_or_else(|| "Not signed in".to_string()),
+    }
 }
 
-async fn do_login(state: &State<'_, AppState>, acc: Account) -> Result<LoginResult, String> {
-    let info = api_call(&state.http, &acc, None, &HashMap::new()).await?;
+/// Verifies an Xtream account is valid and active (returns its `user_info`).
+async fn verify(http: &reqwest::Client, acc: &Account) -> Result<Value, String> {
+    let info = api_call(http, acc, None, &HashMap::new()).await?;
     let auth = &info["user_info"]["auth"];
     let ok = auth == 1 || auth == "1" || auth == true;
     if !ok {
@@ -139,8 +153,24 @@ async fn do_login(state: &State<'_, AppState>, acc: Account) -> Result<LoginResu
     if !status.eq_ignore_ascii_case("active") {
         return Err(format!("Account status: {status}"));
     }
-    *state.account.lock().unwrap() = Some(acc.clone());
-    Ok(LoginResult { server: acc.server, username: acc.username, info })
+    Ok(info)
+}
+
+fn host_name(server: &str) -> String {
+    server.trim_start_matches("https://").trim_start_matches("http://").split(':').next().unwrap_or(server).to_string()
+}
+
+fn persist(app: &tauri::AppHandle, state: &State<'_, AppState>) {
+    if let Ok(dir) = app.path().app_config_dir() {
+        let list = state.accounts.lock().unwrap();
+        let saved: Vec<(store::SavedSource, String)> = list
+            .iter()
+            .map(|a| (store::SavedSource { id: a.id.clone(), name: a.name.clone(), server: a.server.clone(), username: a.username.clone() }, a.password.clone()))
+            .collect();
+        if let Err(e) = store::save(&dir, &saved) {
+            eprintln!("{e}");
+        }
+    }
 }
 
 #[tauri::command]
@@ -179,6 +209,7 @@ fn diagnostics(state: State<'_, AppState>) -> String {
     out
 }
 
+/// Primary sign-in. Replaces any existing sources with this one account.
 #[tauri::command]
 async fn login(
     app: tauri::AppHandle,
@@ -188,60 +219,125 @@ async fn login(
     password: String,
     remember: bool,
 ) -> Result<LoginResult, String> {
+    let server = normalize_server(&server)?;
     let acc = Account {
-        server: normalize_server(&server)?,
+        id: "primary".into(),
+        name: host_name(&server),
+        server,
         username: username.trim().to_string(),
         password,
     };
-    let res = do_login(&state, acc.clone()).await?;
-    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let info = verify(&state.http, &acc).await?;
+    *state.accounts.lock().unwrap() = vec![acc.clone()];
     if remember {
-        let saved = store::Saved { server: acc.server, username: acc.username };
-        if let Err(e) = store::save(&dir, &saved, &acc.password) {
-            eprintln!("{e}");
-        }
-    } else {
+        persist(&app, &state);
+    } else if let Ok(dir) = app.path().app_config_dir() {
         store::clear(&dir);
     }
-    Ok(res)
+    Ok(LoginResult { id: acc.id, name: acc.name, server: acc.server, username: acc.username, info })
 }
 
-/// Signs back in with the saved account, if there is one.
+/// Adds another source (kept alongside the primary).
+#[tauri::command]
+async fn add_source(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    server: String,
+    username: String,
+    password: String,
+) -> Result<SourceInfo, String> {
+    let server = normalize_server(&server)?;
+    let nm = {
+        let n = name.trim();
+        if n.is_empty() { host_name(&server) } else { n.to_string() }
+    };
+    let acc = Account {
+        id: uuid::Uuid::new_v4().simple().to_string(),
+        name: nm,
+        server,
+        username: username.trim().to_string(),
+        password,
+    };
+    verify(&state.http, &acc).await?;
+    state.accounts.lock().unwrap().push(acc.clone());
+    persist(&app, &state);
+    Ok(SourceInfo { id: acc.id, name: acc.name, server: acc.server, username: acc.username })
+}
+
+#[tauri::command]
+fn remove_source(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    if id == "primary" {
+        return Err("Can't remove the primary source; sign out instead.".into());
+    }
+    state.accounts.lock().unwrap().retain(|a| a.id != id);
+    persist(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+fn list_sources(state: State<'_, AppState>) -> Vec<SourceInfo> {
+    state
+        .accounts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|a| SourceInfo { id: a.id.clone(), name: a.name.clone(), server: a.server.clone(), username: a.username.clone() })
+        .collect()
+}
+
+/// Restores the saved sources. Returns the primary's login result (and loads the
+/// extra sources into state so they're usable immediately).
 #[tauri::command]
 async fn restore_session(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<Option<LoginResult>, String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let Some((saved, password)) = store::load(&dir) else {
+    let saved = store::load(&dir);
+    if saved.is_empty() {
         return Ok(None);
-    };
-    let acc = Account { server: saved.server, username: saved.username, password };
-    do_login(&state, acc).await.map(Some)
+    }
+    let accounts: Vec<Account> = saved
+        .iter()
+        .map(|(s, pw)| Account { id: s.id.clone(), name: s.name.clone(), server: s.server.clone(), username: s.username.clone(), password: pw.clone() })
+        .collect();
+    let primary = accounts[0].clone();
+    *state.accounts.lock().unwrap() = accounts;
+    // Verify the primary; extras are validated lazily when first used.
+    match verify(&state.http, &primary).await {
+        Ok(info) => Ok(Some(LoginResult { id: primary.id, name: primary.name, server: primary.server, username: primary.username, info })),
+        Err(e) => Err(e),
+    }
 }
 
 #[tauri::command]
 fn saved_login(app: tauri::AppHandle) -> Option<(String, String)> {
     let dir = app.path().app_config_dir().ok()?;
-    store::load(&dir).map(|(s, _)| (s.server, s.username))
+    store::load(&dir).into_iter().next().map(|(s, _)| (s.server, s.username))
 }
 
 #[tauri::command]
 fn logout(app: tauri::AppHandle, state: State<'_, AppState>) {
-    *state.account.lock().unwrap() = None;
+    state.accounts.lock().unwrap().clear();
     if let Ok(dir) = app.path().app_config_dir() {
         store::clear(&dir);
     }
 }
 
-/// Generic Xtream Codes API call, e.g. action = "get_live_streams", params = {category_id: "5"}.
+/// Generic Xtream Codes API call against one source (the primary when `source` is None).
 #[tauri::command]
-async fn xtream(state: State<'_, AppState>, action: String, params: Option<HashMap<String, String>>) -> Result<Value, String> {
-    let acc = current(&state)?;
+async fn xtream(
+    state: State<'_, AppState>,
+    action: String,
+    params: Option<HashMap<String, String>>,
+    source: Option<String>,
+) -> Result<Value, String> {
+    let acc = find(&state, source.as_deref())?;
     api_call(&state.http, &acc, Some(&action), &params.unwrap_or_default()).await
 }
 
 /// Builds the provider's stream URL. kind = "live" | "movie" | "series".
 #[tauri::command]
-fn stream_url(state: State<'_, AppState>, kind: String, id: String, ext: String) -> Result<String, String> {
-    let acc = current(&state)?;
+fn stream_url(state: State<'_, AppState>, kind: String, id: String, ext: String, source: Option<String>) -> Result<String, String> {
+    let acc = find(&state, source.as_deref())?;
     let path = match kind.as_str() {
         "live" => "live",
         "movie" => "movie",
@@ -326,7 +422,7 @@ pub fn run() {
             let (ffmpeg, ffmpeg_report) = resolve_ffmpeg(app);
             let has_ffmpeg = ffmpeg.is_some();
             let proxy_base = tauri::async_runtime::block_on(proxy::start(http.clone(), ffmpeg))?;
-            app.manage(AppState { http, proxy_base, account: Mutex::new(None), has_ffmpeg, ffmpeg_report });
+            app.manage(AppState { http, proxy_base, accounts: Mutex::new(Vec::new()), has_ffmpeg, ffmpeg_report });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -335,6 +431,9 @@ pub fn run() {
             ffmpeg_log,
             diagnostics,
             login,
+            add_source,
+            remove_source,
+            list_sources,
             restore_session,
             saved_login,
             logout,

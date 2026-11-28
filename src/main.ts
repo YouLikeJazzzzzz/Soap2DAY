@@ -13,9 +13,18 @@ type View = "home" | Kind | "favs" | "appearance" | "settings" | "account";
 type Json = Record<string, any>;
 
 interface LoginResult {
+  id: string;
+  name: string;
   server: string;
   username: string;
   info: Json;
+}
+
+interface SourceInfo {
+  id: string;
+  name: string;
+  server: string;
+  username: string;
 }
 
 /** A playable or openable item, normalised across the three Xtream list types. */
@@ -29,6 +38,16 @@ interface Item {
   sub?: string;
   categoryId?: string;
   adult?: boolean;
+  source?: string; // which signed-in source this came from
+}
+
+// Signed-in sources; [0] is the primary. Populated after login/restore.
+let sources: SourceInfo[] = [];
+function multiSource(): boolean {
+  return sources.length > 1;
+}
+async function loadSources() {
+  sources = await invoke<SourceInfo[]>("list_sources").catch(() => []);
 }
 
 // ---------- Helpers ----------
@@ -46,8 +65,21 @@ const img = (url: unknown) => {
   return /^https?:\/\//i.test(u) ? proxied(u) : "";
 };
 
-function xtream<T = any>(action: string, params?: Record<string, string>): Promise<T> {
-  return invoke<T>("xtream", { action, params: params ?? null });
+function xtream<T = any>(action: string, params?: Record<string, string>, source?: string): Promise<T> {
+  return invoke<T>("xtream", { action, params: params ?? null, source: source ?? null });
+}
+
+/** Fetches a list action from one source and tags each item with that source. */
+function fetchList(action: string, kind: Kind, params: Record<string, string> | undefined, source: string): Promise<Item[]> {
+  return xtream<any[]>(action, params, source)
+    .then((r) => asArray(r).map((x) => toItem(kind, x, source)))
+    .catch(() => []);
+}
+
+/** Fetches a list action from every signed-in source and merges the results. */
+async function fetchAll(action: string, kind: Kind, params?: Record<string, string>): Promise<Item[]> {
+  const res = await Promise.all(sources.map((s) => fetchList(action, kind, params, s.id)));
+  return res.flat();
 }
 
 function asArray(v: unknown): any[] {
@@ -68,7 +100,7 @@ function b64(s: unknown): string {
 const hhmm = (unixSecs: number) =>
   new Date(unixSecs * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-function toItem(kind: Kind, r: Json): Item {
+function toItem(kind: Kind, r: Json, source?: string): Item {
   const adult = String(r.is_adult ?? "") === "1" || r.is_adult === true;
   const categoryId = r.category_id != null ? String(r.category_id) : undefined;
   if (kind === "series") {
@@ -80,6 +112,7 @@ function toItem(kind: Kind, r: Json): Item {
       ext: "",
       categoryId,
       adult,
+      source,
       sub: [String(r.releaseDate ?? r.release_date ?? "").slice(0, 4), r.rating ? `★ ${r.rating}` : ""].filter(Boolean).join(" · "),
     };
   }
@@ -92,6 +125,7 @@ function toItem(kind: Kind, r: Json): Item {
     num: r.num != null ? String(r.num) : undefined,
     categoryId,
     adult,
+    source,
     sub: kind === "movie" && r.rating ? `★ ${r.rating}` : undefined,
   };
 }
@@ -99,7 +133,7 @@ function toItem(kind: Kind, r: Json): Item {
 // ---------- Adult-content filter ----------
 
 const ADULT_RE = /(^|[^a-z])(xxx|porn|p0rn|adult|adults|18\+|\+18|18 ?plus|nsfw|hardcore|eroti|sex|naked|nude|playboy|brazzers|onlyfans|hentai|camgirl|fetish)([^a-z]|$)/i;
-// Category keys ("kind:category_id") known to be adult, filled as categories load.
+// Category keys ("source:kind:category_id") known to be adult.
 const adultCats = new Set<string>();
 let adultCatsReady = false;
 
@@ -107,13 +141,13 @@ function hideAdult(): boolean {
   return settings().hideAdult; // default ON
 }
 
-function markAdultCategories(kind: Kind, cats: any[]) {
+function markAdultCategories(kind: Kind, cats: any[], source: string) {
   for (const c of cats) {
-    if (ADULT_RE.test(String(c.category_name ?? ""))) adultCats.add(`${kind}:${c.category_id}`);
+    if (ADULT_RE.test(String(c.category_name ?? ""))) adultCats.add(`${source}:${kind}:${c.category_id}`);
   }
 }
 
-/** Loads all category lists once so adult filtering works on Home too. */
+/** Loads category lists for every source once, so adult filtering works on Home. */
 async function ensureAdultCategories() {
   if (adultCatsReady) return;
   adultCatsReady = true;
@@ -123,15 +157,17 @@ async function ensureAdultCategories() {
     ["series", "get_series_categories"],
   ];
   await Promise.all(
-    jobs.map(([kind, action]) =>
-      xtream(action).then((r) => markAdultCategories(kind, asArray(r))).catch(() => {}),
+    sources.flatMap((s) =>
+      jobs.map(([kind, action]) =>
+        xtream(action, undefined, s.id).then((r) => markAdultCategories(kind, asArray(r), s.id)).catch(() => {}),
+      ),
     ),
   );
 }
 
 function isAdult(item: Item): boolean {
   if (item.adult) return true;
-  if (item.categoryId && adultCats.has(`${item.kind}:${item.categoryId}`)) return true;
+  if (item.categoryId && adultCats.has(`${item.source ?? "primary"}:${item.kind}:${item.categoryId}`)) return true;
   return ADULT_RE.test(item.name);
 }
 
@@ -405,7 +441,7 @@ function processImage(file: File): Promise<Blob> {
 
 let accountKey = "";
 const favKey = () => `favs:${accountKey}`;
-const favId = (i: Item) => `${i.kind}:${i.id}`;
+const favId = (i: Item) => `${i.source ?? "primary"}:${i.kind}:${i.id}`;
 function favorites(): Item[] {
   return store.get<Item[]>(favKey(), []);
 }
@@ -416,11 +452,11 @@ function toggleFav(i: Item) {
   const list = favorites();
   const idx = list.findIndex((f) => favId(f) === favId(i));
   if (idx >= 0) list.splice(idx, 1);
-  else list.unshift({ kind: i.kind, id: i.id, name: i.name, icon: i.icon, ext: i.ext, sub: i.sub });
+  else list.unshift({ kind: i.kind, id: i.id, name: i.name, icon: i.icon, ext: i.ext, sub: i.sub, source: i.source });
   store.set(favKey(), list);
 }
 
-const posKey = (kind: Kind, id: string) => `pos:${accountKey}:${kind}:${id}`;
+const posKey = (kind: Kind, id: string, source?: string) => `pos:${accountKey}:${source ?? "primary"}:${kind}:${id}`;
 
 // Watch history powers the "Continue Watching" row on Home.
 interface HistItem {
@@ -429,6 +465,7 @@ interface HistItem {
   name: string;
   icon: string;
   ext: string;
+  source?: string;
   durationSecs: number;
   position: number;
   updatedAt: number;
@@ -439,9 +476,9 @@ function history(): HistItem[] {
 }
 function recordHistory(item: Item, durationSecs: number, position: number) {
   if (!accountKey || position < 15) return;
-  const list = history().filter((h) => !(h.kind === item.kind && h.id === item.id));
+  const list = history().filter((h) => !(h.kind === item.kind && h.id === item.id && (h.source ?? "") === (item.source ?? "")));
   list.unshift({
-    kind: item.kind, id: item.id, name: item.name, icon: item.icon, ext: item.ext,
+    kind: item.kind, id: item.id, name: item.name, icon: item.icon, ext: item.ext, source: item.source,
     durationSecs, position: Math.floor(position), updatedAt: Date.now(),
   });
   store.set(histKey(), list.slice(0, 40));
@@ -513,21 +550,34 @@ $("login-form").addEventListener("submit", async (ev) => {
 $("logout").addEventListener("click", async () => {
   await invoke("logout");
   session = null;
+  sources = [];
   cache.clear();
+  adultCats.clear();
+  adultCatsReady = false;
   showLogin();
 });
 
-function enterApp(res: LoginResult) {
+async function enterApp(res: LoginResult) {
   session = res;
   accountKey = `${res.username}@${res.server}`;
-  const host = res.server.replace(/^https?:\/\//, "");
-  $("src-name").textContent = host.split(":")[0] || "Tuner";
-  $("src-sub").textContent = `Xtream · ${res.username}`;
+  await loadSources();
+  updateSourceChip();
   $("login").classList.add("hidden");
   $("app").classList.remove("hidden");
   setView(settings().startView);
   // Check for a newer release once signed in.
   checkForUpdates(false);
+}
+
+function updateSourceChip() {
+  if (multiSource()) {
+    $("src-name").textContent = `${sources.length} sources`;
+    $("src-sub").textContent = sources.map((s) => s.name).join(", ");
+  } else {
+    const s = sources[0];
+    $("src-name").textContent = s ? s.name : "Tuner";
+    $("src-sub").textContent = s ? `Xtream · ${s.username}` : "";
+  }
 }
 
 // ---------- Navigation ----------
@@ -573,12 +623,19 @@ async function setView(v: View) {
 }
 
 async function loadCategories(kind: Kind) {
-  const action = { live: "get_live_categories", movie: "get_vod_categories", series: "get_series_categories" }[kind];
   const cats = $("cats");
+  // With more than one source, category ids collide across servers, so we show
+  // a single merged list rather than per-source categories.
+  if (multiSource()) {
+    cats.innerHTML = "";
+    return;
+  }
+  const source = sources[0]?.id;
+  const action = { live: "get_live_categories", movie: "get_vod_categories", series: "get_series_categories" }[kind];
   cats.innerHTML = `<div class="status">Loading…</div>`;
   try {
-    const list = asArray(await xtream(action));
-    markAdultCategories(kind, list);
+    const list = asArray(await xtream(action, undefined, source));
+    if (source) markAdultCategories(kind, list, source);
     if (view !== kind) return;
     const visible = hideAdult() ? list.filter((c) => !ADULT_RE.test(String(c.category_name ?? ""))) : list;
     cats.innerHTML =
@@ -599,18 +656,21 @@ $("cats").addEventListener("click", (ev) => {
 
 async function loadItems() {
   const kind = view as Kind;
-  const key = `${kind}:${categoryId}`;
+  const single = !multiSource();
+  const cat = single ? categoryId : "";
+  const key = single ? `${kind}:${cat}` : `${kind}:all`;
   const action = { live: "get_live_streams", movie: "get_vod_streams", series: "get_series" }[kind];
   setStatus("Loading…");
   $("list").innerHTML = "";
   try {
     let list = cache.get(key);
     if (!list) {
-      const raw = asArray(await xtream(action, categoryId ? { category_id: categoryId } : undefined));
-      list = raw.map((r) => toItem(kind, r));
+      list = single
+        ? await fetchList(action, kind, cat ? { category_id: cat } : undefined, sources[0]?.id ?? "primary")
+        : await fetchAll(action, kind);
       cache.set(key, list);
     }
-    if (view !== kind || `${kind}:${categoryId}` !== key) return;
+    if (view !== kind) return;
     items = list;
     renderList();
   } catch (e) {
@@ -759,11 +819,11 @@ async function heroBackdrop(item: Item): Promise<string> {
   let url = item.icon;
   try {
     if (item.kind === "movie") {
-      const res = await xtream<Json>("get_vod_info", { vod_id: item.id });
+      const res = await xtream<Json>("get_vod_info", { vod_id: item.id }, item.source);
       const info = res?.info ?? {};
       url = asArray(info.backdrop_path)[0] || info.movie_image || info.cover_big || item.icon;
     } else if (item.kind === "series") {
-      const res = await xtream<Json>("get_series_info", { series_id: item.id });
+      const res = await xtream<Json>("get_series_info", { series_id: item.id }, item.source);
       const info = res?.info ?? {};
       url = asArray(info.backdrop_path)[0] || info.cover || item.icon;
     }
@@ -874,29 +934,27 @@ async function renderHome() {
   const host = $("home");
   host.innerHTML = `<div class="hero"><div class="hero-bg" id="hero-bg"></div><div class="hero-inner" id="hero-inner"></div><div class="hero-dots" id="hero-dots"></div></div><div id="home-rows"><div class="home-empty">Loading…</div></div>`;
 
-  // Fetch the building blocks in parallel (categories too, for adult filtering).
-  const [movies, series] = await Promise.all([
-    xtream<any[]>("get_vod_streams").then((r) => asArray(r).map((x) => toItem("movie", x))).catch(() => [] as Item[]),
-    xtream<any[]>("get_series").then((r) => asArray(r).map((x) => toItem("series", x))).catch(() => [] as Item[]),
+  // Fetch the building blocks from every source in parallel.
+  const [movies, series, liveAll] = await Promise.all([
+    fetchAll("get_vod_streams", "movie"),
+    fetchAll("get_series", "series"),
+    fetchAll("get_live_streams", "live"),
     ensureAdultCategories(),
   ]);
   if (view !== "home") return;
 
   const recentMovies = dropAdult([...movies].reverse()).slice(0, 24);
   const recentSeries = dropAdult([...series].reverse()).slice(0, 24);
-
-  // Recently added live channels (newest stream ids first).
-  const liveAll = await xtream<any[]>("get_live_streams").then((r) => asArray(r).map((x) => toItem("live", x))).catch(() => [] as Item[]);
   const recentLive = dropAdult([...liveAll].sort((a, b) => Number(b.id) - Number(a.id))).slice(0, 24);
 
   const favs = favorites();
   const favVod = dropAdult(favs.filter((f) => f.kind !== "live"));
   const favLive = dropAdult(favs.filter((f) => f.kind === "live"));
   const cont = continueWatching().filter((h) => {
-    const it: Item = { kind: h.kind, id: h.id, name: h.name, icon: h.icon, ext: h.ext };
+    const it: Item = { kind: h.kind, id: h.id, name: h.name, icon: h.icon, ext: h.ext, source: h.source };
     return !hideAdult() || !isAdult(it);
   });
-  const contItems: Item[] = cont.map((h) => ({ kind: h.kind, id: h.id, name: h.name, icon: h.icon, ext: h.ext }));
+  const contItems: Item[] = cont.map((h) => ({ kind: h.kind, id: h.id, name: h.name, icon: h.icon, ext: h.ext, source: h.source }));
 
   // Hero: favorites first, else newest movies.
   heroItems = (favVod.length ? favVod : recentMovies).slice(0, 6);
@@ -921,7 +979,7 @@ async function renderHome() {
   // Fill live-favorite captions with now-playing from the EPG (best effort).
   favLive.slice(0, 12).forEach(async (it) => {
     try {
-      const res = await xtream<Json>("get_short_epg", { stream_id: it.id, limit: "1" });
+      const res = await xtream<Json>("get_short_epg", { stream_id: it.id, limit: "1" }, it.source);
       const now = asArray(res?.epg_listings)[0];
       if (!now) return;
       const title = b64(now.title);
@@ -986,8 +1044,29 @@ function renderSettings() {
   setStatus("");
   const s = settings();
 
+  const sourceRows = sources
+    .map(
+      (src, i) => `<div class="field-row">
+        <span><span class="switch-title">${esc(src.name)}${i === 0 ? " (primary)" : ""}</span><span class="switch-sub">${esc(src.server.replace(/^https?:\/\//, ""))} · ${esc(src.username)}</span></span>
+        ${i === 0 ? "" : `<button class="app-btn" data-rmsource="${esc(src.id)}">Remove</button>`}
+      </span></div>`,
+    )
+    .join("");
+
   $("list").innerHTML = `
     <div class="appearance settings-page">
+      <h3>Sources</h3>
+      <p class="app-hint">Tuner merges content from every signed-in source. Add another Xtream account to pull from multiple servers at once.</p>
+      ${sourceRows}
+      <div class="add-source">
+        <input class="sel src-in" id="as-name" placeholder="Label (optional)" />
+        <input class="sel src-in" id="as-server" placeholder="http://server:port" />
+        <input class="sel src-in" id="as-user" placeholder="Username" />
+        <input class="sel src-in" id="as-pass" type="password" placeholder="Password" />
+        <button class="app-btn primary" id="as-add">Add source</button>
+      </div>
+      <p class="app-hint" id="as-msg"></p>
+
       <h3>Startup</h3>
       <label class="field-row">
         <span><span class="switch-title">Open on</span><span class="switch-sub">Which screen Tuner shows when it launches.</span></span>
@@ -1063,6 +1142,50 @@ function renderSettings() {
     smsg("Favorites cleared.");
   });
   $("set-signout").addEventListener("click", () => $("logout").click());
+
+  // Sources: add / remove.
+  const asMsg = (t: string, bad = false) => {
+    const el = $("as-msg");
+    el.textContent = t;
+    el.style.color = bad ? "var(--error)" : "var(--muted)";
+  };
+  $("list").querySelectorAll<HTMLElement>("[data-rmsource]").forEach((el) =>
+    el.addEventListener("click", async () => {
+      try {
+        await invoke("remove_source", { id: el.dataset.rmsource });
+        await refreshSources();
+        renderSettings();
+      } catch (e) {
+        asMsg(String(e), true);
+      }
+    }),
+  );
+  $("as-add").addEventListener("click", async () => {
+    const server = $<HTMLInputElement>("as-server").value.trim();
+    const user = $<HTMLInputElement>("as-user").value.trim();
+    const pass = $<HTMLInputElement>("as-pass").value;
+    if (!server || !user) return asMsg("Enter at least a server and username.", true);
+    const btn = $<HTMLButtonElement>("as-add");
+    btn.disabled = true;
+    asMsg("Checking…");
+    try {
+      await invoke("add_source", { name: $<HTMLInputElement>("as-name").value.trim(), server, username: user, password: pass });
+      await refreshSources();
+      renderSettings();
+    } catch (e) {
+      btn.disabled = false;
+      asMsg(String(e), true);
+    }
+  });
+}
+
+/** Reloads the source list and refreshes anything that depends on it. */
+async function refreshSources() {
+  await loadSources();
+  cache.clear();
+  adultCats.clear();
+  adultCatsReady = false;
+  updateSourceChip();
 }
 
 // ---------- Account ----------
@@ -1276,7 +1399,7 @@ async function showMovie(item: Item) {
   let info: Json = {};
   let data: Json = {};
   try {
-    const res = await xtream<Json>("get_vod_info", { vod_id: item.id });
+    const res = await xtream<Json>("get_vod_info", { vod_id: item.id }, item.source);
     info = res?.info && !Array.isArray(res.info) ? res.info : {};
     data = res?.movie_data ?? {};
   } catch {
@@ -1286,7 +1409,7 @@ async function showMovie(item: Item) {
   const poster = img(info.movie_image || info.cover_big || item.icon);
   const year = String(info.releasedate ?? info.release_date ?? "").slice(0, 4);
   const meta = [year, info.duration, info.genre, info.rating ? `★ ${info.rating}` : ""].filter(Boolean).join(" · ");
-  const saved = store.get<number>(posKey("movie", item.id), 0);
+  const saved = store.get<number>(posKey("movie", item.id, item.source), 0);
   openDetails(`
     <div class="d-head">
       ${poster ? `<img src="${poster}" alt="">` : ""}
@@ -1329,7 +1452,7 @@ async function showSeries(item: Item) {
   openDetails(`<div class="status">Loading…</div>`);
   let res: Json;
   try {
-    res = await xtream<Json>("get_series_info", { series_id: item.id });
+    res = await xtream<Json>("get_series_info", { series_id: item.id }, item.source);
   } catch (e) {
     return openDetails(`<p class="error">${esc(e)}</p>`);
   }
@@ -1367,7 +1490,7 @@ async function showSeries(item: Item) {
     $("eps").innerHTML = eps.length
       ? eps
           .map((e) => {
-            const saved = store.get<number>(posKey("series", String(e.id)), 0);
+            const saved = store.get<number>(posKey("series", String(e.id), item.source), 0);
             const dur = e.info?.duration ?? "";
             return `<button class="ep" data-ep="${esc(e.id)}">
               <span class="ep-n">${esc(e.episode_num)}</span>
@@ -1378,7 +1501,7 @@ async function showSeries(item: Item) {
       : `<p class="muted">No episodes.</p>`;
     // Build a queue for this season so "autoplay next episode" can advance.
     const queue: QueueEntry[] = eps.map((e) => ({
-      item: { kind: "series", id: String(e.id), name: e.title, icon: "", ext: e.container_extension || "mp4" },
+      item: { kind: "series", id: String(e.id), name: e.title, icon: "", ext: e.container_extension || "mp4", source: item.source },
       title: `${info.name || item.name} · S${s}E${e.episode_num}`,
       dur: durSecs(e.info?.duration_secs, e.info?.duration),
     }));
@@ -1525,8 +1648,8 @@ async function playLive(item: Item) {
   const formats = liveFormats();
   const canHls = formats.length === 0 || formats.includes("m3u8");
   const canTs = formats.length === 0 || formats.includes("ts");
-  const hlsUrl = await invoke<string>("stream_url", { kind: "live", id: item.id, ext: "m3u8" });
-  const tsUrl = await invoke<string>("stream_url", { kind: "live", id: item.id, ext: "ts" });
+  const hlsUrl = await invoke<string>("stream_url", { kind: "live", id: item.id, ext: "m3u8", source: item.source });
+  const tsUrl = await invoke<string>("stream_url", { kind: "live", id: item.id, ext: "ts", source: item.source });
 
   const startTs = () => {
     currentUpstream = tsUrl;
@@ -1564,13 +1687,13 @@ async function playLive(item: Item) {
     startTs();
   }
 
-  loadEpg(item.id);
-  epgTimer = window.setInterval(() => loadEpg(item.id), 120_000);
+  loadEpg(item.id, item.source);
+  epgTimer = window.setInterval(() => loadEpg(item.id, item.source), 120_000);
 }
 
-async function loadEpg(streamId: string) {
+async function loadEpg(streamId: string, source?: string) {
   try {
-    const res = await xtream<Json>("get_short_epg", { stream_id: streamId, limit: "2" });
+    const res = await xtream<Json>("get_short_epg", { stream_id: streamId, limit: "2" }, source);
     const list = asArray(res?.epg_listings);
     const parts = list.slice(0, 2).map((p, i) => {
       const start = Number(p.start_timestamp);
@@ -1627,7 +1750,7 @@ function playFromQueue(queue: QueueEntry[], idx: number) {
   playQueue = queue;
   playQueueIdx = idx;
   const e = queue[idx];
-  playVod(e.item, e.title, store.get<number>(posKey(e.item.kind, e.item.id), 0), e.dur);
+  playVod(e.item, e.title, store.get<number>(posKey(e.item.kind, e.item.id, e.item.source), 0), e.dur);
 }
 
 function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
@@ -1638,8 +1761,8 @@ function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
   }
   openPlayer(title);
   stopPlayback();
-  resumeKey = posKey(item.kind, item.id);
-  invoke<string>("stream_url", { kind: item.kind, id: item.id, ext: item.ext }).then((url) => {
+  resumeKey = posKey(item.kind, item.id, item.source);
+  invoke<string>("stream_url", { kind: item.kind, id: item.id, ext: item.ext, source: item.source }).then((url) => {
     currentUpstream = url;
     vod = { item, upstream: url, durationSecs, startAt, stage: "direct", offset: 0 };
     // Skip straight to transcoding when the webview can't play this container,

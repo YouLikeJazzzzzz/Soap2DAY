@@ -148,6 +148,8 @@ body.has-bg .topbar { border-color: transparent; }
 .field-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; max-width: 560px; background: color-mix(in srgb, var(--panel) 80%, transparent); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 10px; }
 .switch-row { margin-bottom: 10px; }
 .sel { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; color: var(--text); padding: 8px 10px; font-size: 13px; min-width: 150px; }
+.add-source { display: flex; flex-wrap: wrap; gap: 8px; max-width: 560px; margin-top: 10px; }
+.add-source .src-in { flex: 1; min-width: 140px; }
 
 /* Update banner */
 .update-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 26px; background: color-mix(in srgb, var(--accent) 16%, var(--panel)); border-bottom: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line)); font-size: 14px; }
