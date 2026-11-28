@@ -1,10 +1,10 @@
 name: Release
 
-# Builds signed installers + auto-update artifacts and publishes them to the
-# GitHub Release when you push a version tag (e.g. v0.6.0).
+# Builds signed installers + auto-update artifacts and attaches them to the
+# GitHub Release whenever you publish a release in the GitHub UI.
 on:
-  push:
-    tags: ["v*"]
+  release:
+    types: [published]
 
 jobs:
   release:
