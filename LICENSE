@@ -1,0 +1,25 @@
+Copyright (c) 2026 YouLikeJazzzzzz. All rights reserved.
+
+This software and its associated source code (the "Software") are the
+proprietary work of the copyright holder. The Software is published on GitHub
+for reference and viewing only.
+
+No license or permission, express or implied, is granted to any person or
+entity to use, copy, modify, adapt, translate, merge, publish, distribute,
+sublicense, sell, or create derivative works of the Software, in whole or in
+part, by any means, without the prior written permission of the copyright
+holder. Viewing the Software's source code does not grant any such right, and
+no right is granted by implication, estoppel, or otherwise.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Third-party components included in or fetched by this project remain under their
+own licenses — for example Tauri (MIT/Apache-2.0), hls.js (Apache-2.0),
+mpegts.js (Apache-2.0), and ffmpeg (LGPL/GPL depending on the build). Nothing in
+this notice alters or restricts those licenses as they apply to those
+components.

@@ -274,7 +274,10 @@ session automatically.
 
 ## License
 
-No license is currently set. If you intend to share or distribute this project,
-add one (e.g. MIT). Third-party components retain their own licenses: Tauri
-(MIT/Apache-2.0), hls.js (Apache-2.0), mpegts.js (Apache-2.0), and ffmpeg
-(LGPL/GPL depending on the build).
+**Proprietary — all rights reserved.** This project is published for reference
+only. No permission is granted to use, copy, modify, or redistribute the code
+without the copyright holder's written consent. See [`LICENSE`](LICENSE).
+
+Third-party components retain their own licenses: Tauri (MIT/Apache-2.0),
+hls.js (Apache-2.0), mpegts.js (Apache-2.0), and ffmpeg (LGPL/GPL depending on
+the build).
