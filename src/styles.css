@@ -181,6 +181,9 @@ body.has-bg .topbar { border-color: transparent; }
 .tbar .t-seek { flex: 1; accent-color: var(--accent); cursor: pointer; }
 .tbar .t-vol { width: 90px; accent-color: var(--accent); }
 .p-error { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 20px 24px; max-width: 460px; text-align: center; line-height: 1.5; }
+.p-loading { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; align-items: center; gap: 12px; color: #fff; font-size: 15px; }
+.p-loading .spinner { width: 20px; height: 20px; border-radius: 50%; border: 2.5px solid rgba(255,255,255,.25); border-top-color: #fff; animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 
 /* Account */
 .kv { display: grid; grid-template-columns: 180px 1fr; gap: 10px 20px; max-width: 640px; }

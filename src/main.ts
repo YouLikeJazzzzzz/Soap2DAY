@@ -1143,6 +1143,7 @@ function stopPlayback() {
   currentUpstream = "";
   vod = null;
   $("tbar").classList.add("hidden");
+  hideLoading();
 }
 
 /** Shows native controls for direct/live playback, or the custom strip (with a
@@ -1170,11 +1171,14 @@ function closePlayer() {
 }
 
 function showError(msg: string) {
+  hideLoading();
   const el = $("p-error");
   el.innerHTML = `${esc(msg)}<br><br><span class="muted">Try “Open in VLC” at the top right.</span>`;
   el.classList.remove("hidden");
 }
 const hideError = () => $("p-error").classList.add("hidden");
+const showLoading = () => $("p-loading").classList.remove("hidden");
+const hideLoading = () => $("p-loading").classList.add("hidden");
 
 let mediaSwitching = false;
 
@@ -1185,7 +1189,10 @@ video.addEventListener("error", () => {
   if (vod) return vodPlaybackFailed(); // escalate: direct -> transcode -> VLC
   showError("This video's format isn't supported by the built-in player.");
 });
-video.addEventListener("playing", hideError);
+video.addEventListener("playing", () => {
+  hideError();
+  hideLoading();
+});
 
 $("p-external").addEventListener("click", async () => {
   if (!currentUpstream) return;
@@ -1294,6 +1301,15 @@ function armWatchdog(ms: number) {
   }, ms);
 }
 
+// Tauri uses WKWebView (WebKit) on macOS and WebView2 (Chromium) on Windows.
+// Chromium decodes MKV and more directly; WebKit can't, so on WebKit we skip the
+// doomed direct attempt for those containers and transcode immediately.
+const IS_WEBKIT = /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg|CriOS/.test(navigator.userAgent);
+const WEBKIT_CANT_PLAY = new Set(["mkv", "avi", "ts", "flv", "wmv", "webm", "ogv", "ogg", "m2ts", "mpg", "mpeg", "divx", "vob", "3gp"]);
+function mustTranscode(ext: string): boolean {
+  return IS_WEBKIT && WEBKIT_CANT_PLAY.has(ext.toLowerCase().replace(/^\./, ""));
+}
+
 function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
   openPlayer(title);
   stopPlayback();
@@ -1301,12 +1317,18 @@ function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
   invoke<string>("stream_url", { kind: item.kind, id: item.id, ext: item.ext }).then((url) => {
     currentUpstream = url;
     vod = { item, upstream: url, durationSecs, startAt, stage: "direct", offset: 0 };
-    // Try the webview's own decoder first; escalate on error OR on a stall.
+    // Skip straight to transcoding when the webview can't play this container,
+    // instead of waiting for a direct attempt that will only stall.
+    if (transcodeReady && mustTranscode(item.ext)) {
+      void startTranscode("audio", startAt);
+      return;
+    }
+    // Otherwise try the webview's own decoder first; escalate on error or stall.
     setNativeControls(true);
     video.src = proxied(url);
     if (startAt > 0) video.addEventListener("loadedmetadata", () => (video.currentTime = startAt), { once: true });
     video.play().catch(() => {});
-    armWatchdog(6000);
+    armWatchdog(IS_WEBKIT ? 3500 : 6000);
   });
 }
 
@@ -1345,6 +1367,7 @@ async function startTranscode(mode: "audio" | "full", atSeconds: number): Promis
   vod.offset = Math.max(0, Math.floor(atSeconds));
   escalating = true; // cleared on loadstart of the new source
   hideError();
+  showLoading();
   stopMediaOnly();
   setNativeControls(false);
   updateTbar();
@@ -1413,6 +1436,7 @@ video.addEventListener("timeupdate", () => {
     clearTimeout(vodWatchdog);
     vodWatchdog = 0;
   }
+  if (video.currentTime > 0.6) hideLoading();
   if (Date.now() - lastSave > 5000) {
     lastSave = Date.now();
     saveResume();
