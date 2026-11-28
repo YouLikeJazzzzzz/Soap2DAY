@@ -143,6 +143,30 @@ body.has-bg .topbar { border-color: transparent; }
 .switch.on { background: var(--accent); }
 .switch.on .knob { transform: translateX(20px); }
 
+/* Settings page */
+.settings-page { max-width: 640px; }
+.field-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; max-width: 560px; background: color-mix(in srgb, var(--panel) 80%, transparent); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 10px; }
+.switch-row { margin-bottom: 10px; }
+.sel { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; color: var(--text); padding: 8px 10px; font-size: 13px; min-width: 150px; }
+
+/* Update banner */
+.update-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 26px; background: color-mix(in srgb, var(--accent) 16%, var(--panel)); border-bottom: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line)); font-size: 14px; }
+.update-actions { display: flex; align-items: center; gap: 10px; }
+.update-btn { background: var(--accent); color: var(--accent-text); border: 0; border-radius: 8px; padding: 7px 16px; font-weight: 600; cursor: pointer; }
+.update-x { background: none; border: 0; color: var(--muted); font-size: 15px; cursor: pointer; }
+
+/* Toast */
+.toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); z-index: 40; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 11px 18px; font-size: 14px; box-shadow: 0 10px 30px rgba(0,0,0,.4); }
+
+/* Density + reduced motion */
+:root[data-density="compact"] .grid { gap: 12px 12px; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); }
+:root[data-density="compact"] .row { padding: 5px 10px; }
+:root[data-density="compact"] .hrow { margin-top: 18px; }
+:root[data-motion="reduce"] .hcard .thumb,
+:root[data-motion="reduce"] .hero-bg,
+:root[data-motion="reduce"] .swatch .poster { transition: none !important; }
+:root[data-motion="reduce"] .hcard:hover .thumb { transform: none; }
+
 /* Live channel rows */
 .rows { display: grid; gap: 2px; }
 .row { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 8px; background: none; border: 0; text-align: left; width: 100%; }

@@ -1,12 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 import Hls from "hls.js";
 import mpegts from "mpegts.js";
 import { BUILTIN_THEMES, TOKEN_VARS, type Theme } from "./themes";
 
+const REPO = "YouLikeJazzzzzz/soap2day";
+
 // ---------- Types ----------
 
 type Kind = "live" | "movie" | "series";
-type View = "home" | Kind | "favs" | "appearance" | "account";
+type View = "home" | Kind | "favs" | "appearance" | "settings" | "account";
 type Json = Record<string, any>;
 
 interface LoginResult {
@@ -101,7 +104,7 @@ const adultCats = new Set<string>();
 let adultCatsReady = false;
 
 function hideAdult(): boolean {
-  return store.get<boolean>("hideAdult", true); // default ON
+  return settings().hideAdult; // default ON
 }
 
 function markAdultCategories(kind: Kind, cats: any[]) {
@@ -155,6 +158,97 @@ const store = {
     }
   },
 };
+
+// ---------- Settings ----------
+
+type RailKey = "continue" | "liveFavs" | "recentLive" | "favs" | "newMovies" | "newSeries";
+
+interface Settings {
+  startView: "home" | "live" | "movie" | "series";
+  hideAdult: boolean;
+  autoplayNext: boolean;
+  rememberVolume: boolean;
+  forceTranscode: boolean;
+  rails: Record<RailKey, boolean>;
+  density: "comfortable" | "compact";
+  reduceMotion: boolean;
+}
+
+const DEFAULT_SETTINGS: Settings = {
+  startView: "home",
+  hideAdult: true,
+  autoplayNext: true,
+  rememberVolume: true,
+  forceTranscode: false,
+  rails: { continue: true, liveFavs: true, recentLive: true, favs: true, newMovies: true, newSeries: true },
+  density: "comfortable",
+  reduceMotion: false,
+};
+
+function settings(): Settings {
+  const s = store.get<Partial<Settings>>("settings", {});
+  return {
+    ...DEFAULT_SETTINGS,
+    ...s,
+    rails: { ...DEFAULT_SETTINGS.rails, ...(s.rails ?? {}) },
+    // Migrate the old standalone key.
+    hideAdult: s.hideAdult ?? store.get<boolean>("hideAdult", true),
+  };
+}
+function setSetting<K extends keyof Settings>(key: K, value: Settings[K]) {
+  store.set("settings", { ...settings(), [key]: value });
+  applyDensity();
+}
+function applyDensity() {
+  const s = settings();
+  document.documentElement.dataset.density = s.density;
+  document.documentElement.dataset.motion = s.reduceMotion ? "reduce" : "full";
+}
+
+// ---------- Toast + update check ----------
+
+let toastTimer = 0;
+function toast(msg: string) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => el.classList.add("hidden"), 3500);
+}
+
+let appVersion = "0.0.0";
+
+/** Compares dotted versions; returns >0 if a is newer than b. */
+function cmpVer(a: string, b: string): number {
+  const pa = a.split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = b.split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0);
+  }
+  return 0;
+}
+
+async function checkForUpdates(manual = false) {
+  try {
+    const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
+      headers: { Accept: "application/vnd.github+json" },
+    });
+    if (!res.ok) throw new Error(String(res.status));
+    const rel = await res.json();
+    const latest = String(rel.tag_name ?? "").replace(/^v/i, "");
+    if (latest && cmpVer(latest, appVersion) > 0) {
+      $("update-text").textContent = `Update available — v${latest} (you have v${appVersion})`;
+      $("update-banner").classList.remove("hidden");
+      $("update-get").onclick = () => invoke("open_url", { url: String(rel.html_url) }).catch(() => {});
+    } else if (manual) {
+      toast(`You're on the latest version (v${appVersion}).`);
+    }
+  } catch {
+    if (manual) toast("Couldn't check for updates right now.");
+  }
+}
+
+$("update-dismiss").addEventListener("click", () => $("update-banner").classList.add("hidden"));
 
 // ---------- Appearance: themes & background ----------
 
@@ -357,6 +451,8 @@ const cache = new Map<string, Item[]>();
 // ---------- Login ----------
 
 async function startup() {
+  applyDensity();
+  appVersion = (await getVersion().catch(() => "")) || "0.0.0";
   proxyBase = await invoke<string>("proxy_base");
   transcodeReady = await invoke<boolean>("transcode_ready").catch(() => false);
   try {
@@ -416,7 +512,9 @@ function enterApp(res: LoginResult) {
   $("src-sub").textContent = `Xtream · ${res.username}`;
   $("login").classList.add("hidden");
   $("app").classList.remove("hidden");
-  setView("home");
+  setView(settings().startView);
+  // Check for a newer release once signed in.
+  checkForUpdates(false);
 }
 
 // ---------- Navigation ----------
@@ -432,6 +530,7 @@ const TITLES: Record<View, string> = {
   series: "Series",
   favs: "Favorites",
   appearance: "Appearance",
+  settings: "Settings",
   account: "Account",
 };
 
@@ -449,6 +548,7 @@ async function setView(v: View) {
 
   $("view-title").textContent = TITLES[v];
   if (v === "appearance") return renderAppearance();
+  if (v === "settings") return renderSettings();
   if (v === "account") return renderAccount();
   if (v === "favs") {
     $("cats").innerHTML = "";
@@ -772,6 +872,10 @@ async function renderHome() {
   const recentMovies = dropAdult([...movies].reverse()).slice(0, 24);
   const recentSeries = dropAdult([...series].reverse()).slice(0, 24);
 
+  // Recently added live channels (newest stream ids first).
+  const liveAll = await xtream<any[]>("get_live_streams").then((r) => asArray(r).map((x) => toItem("live", x))).catch(() => [] as Item[]);
+  const recentLive = dropAdult([...liveAll].sort((a, b) => Number(b.id) - Number(a.id))).slice(0, 24);
+
   const favs = favorites();
   const favVod = dropAdult(favs.filter((f) => f.kind !== "live"));
   const favLive = dropAdult(favs.filter((f) => f.kind === "live"));
@@ -785,18 +889,20 @@ async function renderHome() {
   heroItems = (favVod.length ? favVod : recentMovies).slice(0, 6);
   if (!heroItems.length) heroItems = recentSeries.slice(0, 6);
 
+  const rails = settings().rails;
   const rowsHtml =
-    homeRow("Continue Watching", cont.map((h, i) => homeCard(contItems[i], { wide: true, resume: h.position, dur: h.durationSecs })).join(""), cont.length) +
-    homeRow("Live now on your favorites", favLive.map((it) => homeCard(it, { live: true, epg: "Live" })).join(""), favLive.length, "live") +
-    homeRow("Your favorites", favVod.map((it) => homeCard(it)).join(""), favVod.length, "favs") +
-    homeRow("New movies", recentMovies.map((it) => homeCard(it)).join(""), recentMovies.length, "movie") +
-    homeRow("New series", recentSeries.map((it) => homeCard(it)).join(""), recentSeries.length, "series");
+    (rails.continue ? homeRow("Continue Watching", cont.map((h, i) => homeCard(contItems[i], { wide: true, resume: h.position, dur: h.durationSecs })).join(""), cont.length) : "") +
+    (rails.liveFavs ? homeRow("Live now on your favorites", favLive.map((it) => homeCard(it, { live: true, epg: "Live" })).join(""), favLive.length, "live") : "") +
+    (rails.recentLive ? homeRow("Recently added channels", recentLive.map((it) => homeCard(it, { live: true, epg: "" })).join(""), recentLive.length, "live") : "") +
+    (rails.favs ? homeRow("Your favorites", favVod.map((it) => homeCard(it)).join(""), favVod.length, "favs") : "") +
+    (rails.newMovies ? homeRow("New movies", recentMovies.map((it) => homeCard(it)).join(""), recentMovies.length, "movie") : "") +
+    (rails.newSeries ? homeRow("New series", recentSeries.map((it) => homeCard(it)).join(""), recentSeries.length, "series") : "");
 
   $("home-rows").innerHTML = rowsHtml || `<div class="home-empty">Nothing to show yet. Browse Movies or Live TV from the sidebar, and add favorites to fill your home screen.</div>`;
 
   if (heroItems.length) {
     setHero(0);
-    heroTimer = window.setInterval(() => setHero(heroIndex + 1), 9000);
+    if (!settings().reduceMotion) heroTimer = window.setInterval(() => setHero(heroIndex + 1), 9000);
   }
 
   // Fill live-favorite captions with now-playing from the EPG (best effort).
@@ -842,6 +948,109 @@ $("home").addEventListener("click", (ev) => {
   const seeAll = (ev.target as HTMLElement).closest<HTMLElement>("[data-seeall]");
   if (seeAll) setView(seeAll.dataset.seeall as View);
 });
+
+// ---------- Settings ----------
+
+function toggleRow(id: string, title: string, sub: string, on: boolean): string {
+  return `<label class="switch-row">
+    <span><span class="switch-title">${esc(title)}</span><span class="switch-sub">${esc(sub)}</span></span>
+    <span class="switch ${on ? "on" : ""}" data-toggle="${id}"><span class="knob"></span></span>
+  </label>`;
+}
+
+const RAIL_LABELS: [RailKey, string][] = [
+  ["continue", "Continue Watching"],
+  ["liveFavs", "Live now on your favorites"],
+  ["recentLive", "Recently added channels"],
+  ["favs", "Your favorites"],
+  ["newMovies", "New movies"],
+  ["newSeries", "New series"],
+];
+
+function renderSettings() {
+  $("cats").innerHTML = "";
+  $("more").classList.add("hidden");
+  setStatus("");
+  const s = settings();
+
+  $("list").innerHTML = `
+    <div class="appearance settings-page">
+      <h3>Startup</h3>
+      <label class="field-row">
+        <span><span class="switch-title">Open on</span><span class="switch-sub">Which screen Tuner shows when it launches.</span></span>
+        <select class="sel" data-set="startView">
+          ${(["home", "live", "movie", "series"] as const).map((v) => `<option value="${v}" ${s.startView === v ? "selected" : ""}>${TITLES[v]}</option>`).join("")}
+        </select>
+      </label>
+
+      <h3>Content</h3>
+      ${toggleRow("hideAdult", "Hide adult content", "Filters adult categories and titles everywhere.", s.hideAdult)}
+
+      <h3>Playback</h3>
+      ${toggleRow("autoplayNext", "Autoplay next episode", "Continue to the next episode automatically.", s.autoplayNext)}
+      ${toggleRow("rememberVolume", "Remember volume", "Keep the same volume between sessions.", s.rememberVolume)}
+      ${toggleRow("forceTranscode", "Always convert video", "Skip direct play and always use the converter. Slower to start, but most consistent.", s.forceTranscode)}
+
+      <h3>Home rails</h3>
+      <p class="app-hint">Choose which rows appear on the Home screen.</p>
+      ${RAIL_LABELS.map(([k, label]) => toggleRow(`rail:${k}`, label, "", s.rails[k])).join("")}
+
+      <h3>Interface</h3>
+      <label class="field-row">
+        <span><span class="switch-title">Density</span><span class="switch-sub">Spacing of lists and rows.</span></span>
+        <select class="sel" data-set="density">
+          <option value="comfortable" ${s.density === "comfortable" ? "selected" : ""}>Comfortable</option>
+          <option value="compact" ${s.density === "compact" ? "selected" : ""}>Compact</option>
+        </select>
+      </label>
+      ${toggleRow("reduceMotion", "Reduce motion", "Turn off the hero auto-rotate and hover animations.", s.reduceMotion)}
+
+      <h3>Updates</h3>
+      <div class="field-row">
+        <span><span class="switch-title">Version ${esc(appVersion)}</span><span class="switch-sub">Tuner checks for a newer release on launch.</span></span>
+        <button class="app-btn primary" id="set-check-update">Check now</button>
+      </div>
+
+      <h3>Data</h3>
+      <div class="app-row">
+        <button class="app-btn" id="set-clear-history">Clear watch history</button>
+        <button class="app-btn" id="set-clear-favs">Clear favorites</button>
+        <button class="app-btn" id="set-signout">Sign out</button>
+      </div>
+      <p class="app-hint" id="set-msg"></p>
+    </div>`;
+
+  // Toggles.
+  $("list").querySelectorAll<HTMLElement>("[data-toggle]").forEach((el) =>
+    el.addEventListener("click", () => {
+      const key = el.dataset.toggle!;
+      if (key.startsWith("rail:")) {
+        const rk = key.slice(5) as RailKey;
+        setSetting("rails", { ...settings().rails, [rk]: !settings().rails[rk] });
+      } else {
+        const k = key as keyof Settings;
+        setSetting(k, !(settings() as any)[k]);
+      }
+      el.classList.toggle("on");
+    }),
+  );
+  // Selects.
+  $("list").querySelectorAll<HTMLSelectElement>("[data-set]").forEach((el) =>
+    el.addEventListener("change", () => setSetting(el.dataset.set as keyof Settings, el.value as any)),
+  );
+
+  $("set-check-update").addEventListener("click", () => checkForUpdates(true));
+  const smsg = (t: string) => ($("set-msg").textContent = t);
+  $("set-clear-history").addEventListener("click", () => {
+    store.set(histKey(), []);
+    smsg("Watch history cleared.");
+  });
+  $("set-clear-favs").addEventListener("click", () => {
+    store.set(favKey(), []);
+    smsg("Favorites cleared.");
+  });
+  $("set-signout").addEventListener("click", () => $("logout").click());
+}
 
 // ---------- Account ----------
 
@@ -895,15 +1104,6 @@ function renderAppearance() {
 
   $("list").innerHTML = `
     <div class="appearance">
-      <h3>Content</h3>
-      <label class="switch-row">
-        <span>
-          <span class="switch-title">Hide adult content</span>
-          <span class="switch-sub">Filters out adult categories and titles across Home, Movies, Series and Live.</span>
-        </span>
-        <span class="switch ${hideAdult() ? "on" : ""}" id="adult-switch"><span class="knob"></span></span>
-      </label>
-
       <h3>Theme</h3>
       <div class="theme-grid" id="builtin-grid">${builtinHtml}</div>
 
@@ -940,12 +1140,6 @@ function renderAppearance() {
     el.textContent = text;
     el.style.color = bad ? "var(--error)" : "var(--muted)";
   };
-
-  // Adult-content switch.
-  $("adult-switch").addEventListener("click", () => {
-    store.set("hideAdult", !hideAdult());
-    $("adult-switch").classList.toggle("on", hideAdult());
-  });
 
   // Theme selection + delete.
   $("list").querySelectorAll<HTMLElement>("[data-theme]").forEach((el) =>
@@ -1169,12 +1363,16 @@ async function showSeries(item: Item) {
           })
           .join("")
       : `<p class="muted">No episodes.</p>`;
+    // Build a queue for this season so "autoplay next episode" can advance.
+    const queue: QueueEntry[] = eps.map((e) => ({
+      item: { kind: "series", id: String(e.id), name: e.title, icon: "", ext: e.container_extension || "mp4" },
+      title: `${info.name || item.name} · S${s}E${e.episode_num}`,
+      dur: durSecs(e.info?.duration_secs, e.info?.duration),
+    }));
     $("eps").querySelectorAll<HTMLButtonElement>(".ep").forEach((b) =>
       b.addEventListener("click", () => {
-        const e = eps.find((x) => String(x.id) === b.dataset.ep)!;
-        const ep: Item = { kind: "series", id: String(e.id), name: e.title, icon: "", ext: e.container_extension || "mp4" };
-        const epDur = durSecs(e.info?.duration_secs, e.info?.duration);
-        playVod(ep, `${info.name || item.name} · S${s}E${e.episode_num}`, store.get<number>(posKey("series", ep.id), 0), epDur);
+        const idx = eps.findIndex((x) => String(x.id) === b.dataset.ep);
+        if (idx >= 0) playFromQueue(queue, idx);
       }),
     );
   };
@@ -1250,7 +1448,16 @@ function openPlayer(title: string) {
   video.controls = true;
   $("tbar").classList.add("hidden");
   $("player").classList.remove("hidden");
+  if (settings().rememberVolume) {
+    const v = store.get<number>("volume", 1);
+    video.volume = Math.min(1, Math.max(0, v));
+  }
 }
+
+// Persist volume for "remember volume".
+video.addEventListener("volumechange", () => {
+  if (settings().rememberVolume) store.set("volume", video.volume);
+});
 
 function closePlayer() {
   saveResume();
@@ -1398,7 +1605,24 @@ function mustTranscode(ext: string): boolean {
   return IS_WEBKIT && WEBKIT_CANT_PLAY.has(ext.toLowerCase().replace(/^\./, ""));
 }
 
+// Episode queue, for "autoplay next episode".
+interface QueueEntry { item: Item; title: string; dur: number; }
+let playQueue: QueueEntry[] = [];
+let playQueueIdx = -1;
+
+function playFromQueue(queue: QueueEntry[], idx: number) {
+  playQueue = queue;
+  playQueueIdx = idx;
+  const e = queue[idx];
+  playVod(e.item, e.title, store.get<number>(posKey(e.item.kind, e.item.id), 0), e.dur);
+}
+
 function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
+  // A single (non-queued) play clears any episode queue.
+  if (!playQueue.length || playQueue[playQueueIdx]?.item.id !== item.id) {
+    playQueue = [];
+    playQueueIdx = -1;
+  }
   openPlayer(title);
   stopPlayback();
   resumeKey = posKey(item.kind, item.id);
@@ -1407,7 +1631,7 @@ function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
     vod = { item, upstream: url, durationSecs, startAt, stage: "direct", offset: 0 };
     // Skip straight to transcoding when the webview can't play this container,
     // instead of waiting for a direct attempt that will only stall.
-    if (transcodeReady && mustTranscode(item.ext)) {
+    if (transcodeReady && (settings().forceTranscode || mustTranscode(item.ext))) {
       void startTranscode("audio", startAt);
       return;
     }
@@ -1534,6 +1758,11 @@ video.addEventListener("ended", () => {
   if (resumeKey) store.set(resumeKey, 0);
   // Mark finished so it drops out of Continue Watching.
   if (vod?.item && vod.durationSecs) recordHistory(vod.item, vod.durationSecs, vod.durationSecs);
+  // Autoplay the next episode in the queue.
+  if (settings().autoplayNext && playQueueIdx >= 0 && playQueueIdx + 1 < playQueue.length) {
+    const next = playQueueIdx + 1;
+    playFromQueue(playQueue, next);
+  }
 });
 
 // ---------- Custom controls (transcode mode) ----------

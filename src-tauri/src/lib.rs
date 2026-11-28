@@ -296,6 +296,22 @@ fn open_external(url: String) -> Result<(), String> {
     Err("Couldn't find VLC. Install it from videolan.org and try again.".into())
 }
 
+/// Opens a URL in the user's default web browser.
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("bad url".into());
+    }
+    use std::process::Command;
+    #[cfg(target_os = "macos")]
+    let ok = Command::new("open").arg(&url).spawn().is_ok();
+    #[cfg(target_os = "windows")]
+    let ok = Command::new("cmd").args(["/C", "start", "", &url]).spawn().is_ok();
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let ok = Command::new("xdg-open").arg(&url).spawn().is_ok();
+    if ok { Ok(()) } else { Err("couldn't open browser".into()) }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -322,7 +338,8 @@ pub fn run() {
             logout,
             xtream,
             stream_url,
-            open_external
+            open_external,
+            open_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running app");
