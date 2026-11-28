@@ -274,9 +274,10 @@ session automatically.
 
 ## License
 
-**Proprietary — all rights reserved.** This project is published for reference
-only. No permission is granted to use, copy, modify, or redistribute the code
-without the copyright holder's written consent. See [`LICENSE`](LICENSE).
+**Source-available — all rights reserved.** You may download, run, and read the
+Software for your own personal use. You may **not** copy, redistribute, modify,
+reimplement/"remake," sell, or present it as your own without written
+permission. See [`LICENSE`](LICENSE).
 
 Third-party components retain their own licenses: Tauri (MIT/Apache-2.0),
 hls.js (Apache-2.0), mpegts.js (Apache-2.0), and ffmpeg (LGPL/GPL depending on

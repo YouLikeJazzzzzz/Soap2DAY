@@ -1,22 +1,43 @@
+Tuner License
 Copyright (c) 2026 YouLikeJazzzzzz. All rights reserved.
 
-This software and its associated source code (the "Software") are the
-proprietary work of the copyright holder. The Software is published on GitHub
-for reference and viewing only.
+This is a source-available license. The source code of this software (the
+"Software") is published so that people may read it and use the Software, but it
+remains the property of the copyright holder.
 
-No license or permission, express or implied, is granted to any person or
-entity to use, copy, modify, adapt, translate, merge, publish, distribute,
-sublicense, sell, or create derivative works of the Software, in whole or in
-part, by any means, without the prior written permission of the copyright
-holder. Viewing the Software's source code does not grant any such right, and
-no right is granted by implication, estoppel, or otherwise.
+1. Permitted use.
+   You may download, install, and run the Software for your own personal,
+   non-commercial use, and you may read its source code.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER
-IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN
-CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+2. Not permitted.
+   Except as required to download and run your own personal copy under Section 1,
+   you may NOT, without the prior written permission of the copyright holder:
+     (a) copy, reproduce, or republish the Software or its source code;
+     (b) distribute, share, upload, sell, rent, sublicense, or otherwise make the
+         Software available to any other person or entity;
+     (c) modify, adapt, translate, or create derivative works of the Software, or
+         reimplement, "remake," or build a competing or similar work from it, in
+         whole or in part;
+     (d) remove, obscure, or alter any copyright, author, or attribution notice;
+     (e) represent the Software, or any part of it, as your own work.
+
+3. Attribution and ownership.
+   The copyright holder remains the sole owner of the Software. No ownership or
+   intellectual-property right is transferred by this license. Nothing here is
+   granted by implication, estoppel, or otherwise beyond the rights expressly
+   stated in Section 1.
+
+4. Termination.
+   Any use that breaches this license terminates your rights under it
+   automatically.
+
+5. No warranty.
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER
+   IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN
+   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Third-party components included in or fetched by this project remain under their
 own licenses — for example Tauri (MIT/Apache-2.0), hls.js (Apache-2.0),
