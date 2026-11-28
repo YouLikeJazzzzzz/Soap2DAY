@@ -13,6 +13,7 @@ Built with [Tauri 2](https://tauri.app): a Rust backend with an HTML/TypeScript 
 - In-app playback of formats the system can't decode (MKV, AC3/DTS audio, HEVC) via bundled ffmpeg
 - Resume where you left off in movies and episodes
 - Favorites and search
+- Appearance: 30 built-in themes, import/export custom themes (JSON), and set any image as a frosted-glass background
 - Password stored in the OS keychain (macOS Keychain / Windows Credential Manager)
 - "Open in VLC" as a last-resort fallback
 

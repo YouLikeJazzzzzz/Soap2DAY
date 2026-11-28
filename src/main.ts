@@ -1,11 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import Hls from "hls.js";
 import mpegts from "mpegts.js";
+import { BUILTIN_THEMES, TOKEN_VARS, type Theme } from "./themes";
 
 // ---------- Types ----------
 
 type Kind = "live" | "movie" | "series";
-type View = Kind | "favs" | "account";
+type View = Kind | "favs" | "appearance" | "account";
 type Json = Record<string, any>;
 
 interface LoginResult {
@@ -103,6 +104,146 @@ const store = {
     }
   },
 };
+
+// ---------- Appearance: themes & background ----------
+
+const REQUIRED_TOKENS = Object.keys(TOKEN_VARS) as (keyof typeof TOKEN_VARS)[];
+
+function customThemes(): Theme[] {
+  return store.get<Theme[]>("customThemes", []);
+}
+function allThemes(): Theme[] {
+  return [...BUILTIN_THEMES, ...customThemes()];
+}
+function currentThemeId(): string {
+  return store.get<string>("themeId", "ember");
+}
+
+function applyTheme(theme: Theme) {
+  const root = document.documentElement;
+  for (const k of REQUIRED_TOKENS) root.style.setProperty(TOKEN_VARS[k], theme.vars[k]);
+  root.style.colorScheme = theme.scheme;
+  store.set("themeId", theme.id);
+}
+
+function applySavedTheme() {
+  const theme = allThemes().find((x) => x.id === currentThemeId()) ?? BUILTIN_THEMES[0];
+  applyTheme(theme);
+}
+
+/** Validates and normalizes an imported theme object. */
+function normalizeTheme(obj: any, fallback: Theme): Theme | null {
+  if (!obj || typeof obj !== "object") return null;
+  const src = obj.vars && typeof obj.vars === "object" ? obj.vars : obj;
+  const vars: any = {};
+  for (const k of REQUIRED_TOKENS) {
+    const v = src[k];
+    vars[k] = typeof v === "string" && v.trim() ? v.trim() : fallback.vars[k];
+  }
+  const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim().slice(0, 40) : "Imported theme";
+  const scheme = obj.scheme === "light" ? "light" : "dark";
+  const id = "custom-" + Math.random().toString(36).slice(2, 9);
+  return { id, name, scheme, vars };
+}
+
+function addCustomTheme(theme: Theme) {
+  const list = customThemes();
+  list.push(theme);
+  store.set("customThemes", list);
+}
+function deleteCustomTheme(id: string) {
+  store.set("customThemes", customThemes().filter((x) => x.id !== id));
+  if (currentThemeId() === id) applyTheme(BUILTIN_THEMES[0]);
+}
+
+// Background image lives in IndexedDB (too big for localStorage); its dim/blur
+// settings live in localStorage.
+const BG_DB = "tuner-media";
+function idb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(BG_DB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("bg");
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbPut(key: string, val: Blob | null) {
+  const db = await idb();
+  await new Promise<void>((res, rej) => {
+    const tx = db.transaction("bg", "readwrite");
+    const store = tx.objectStore("bg");
+    if (val) store.put(val, key);
+    else store.delete(key);
+    tx.oncomplete = () => res();
+    tx.onerror = () => rej(tx.error);
+  });
+}
+async function idbGet(key: string): Promise<Blob | null> {
+  const db = await idb();
+  return new Promise((res) => {
+    const tx = db.transaction("bg", "readonly");
+    const req = tx.objectStore("bg").get(key);
+    req.onsuccess = () => res((req.result as Blob) ?? null);
+    req.onerror = () => res(null);
+  });
+}
+
+let bgObjectUrl = "";
+function bgDim(): number {
+  return store.get<number>("bgDim", 55);
+}
+function bgBlur(): number {
+  return store.get<number>("bgBlur", 4);
+}
+function setBgVars() {
+  document.documentElement.style.setProperty("--bg-dim", `${bgDim()}%`);
+  document.documentElement.style.setProperty("--bg-blur", `${bgBlur()}px`);
+}
+
+async function applyBackground() {
+  setBgVars();
+  const blob = await idbGet("bg").catch(() => null);
+  if (bgObjectUrl) URL.revokeObjectURL(bgObjectUrl);
+  if (blob) {
+    bgObjectUrl = URL.createObjectURL(blob);
+    $("bg-layer").style.backgroundImage = `url("${bgObjectUrl}")`;
+    document.body.classList.add("has-bg");
+  } else {
+    bgObjectUrl = "";
+    $("bg-layer").style.backgroundImage = "";
+    document.body.classList.remove("has-bg");
+  }
+}
+
+/** Downscales a picked image to a sensible size so it stays small and fast. */
+function processImage(file: File): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const im = new Image();
+    im.onload = () => {
+      URL.revokeObjectURL(url);
+      const max = 2560;
+      let { width, height } = im;
+      if (width > max || height > max) {
+        const s = max / Math.max(width, height);
+        width = Math.round(width * s);
+        height = Math.round(height * s);
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return reject(new Error("no canvas"));
+      ctx.drawImage(im, 0, 0, width, height);
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("encode failed"))), "image/jpeg", 0.85);
+    };
+    im.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("not an image"));
+    };
+    im.src = url;
+  });
+}
 
 let accountKey = "";
 const favKey = () => `favs:${accountKey}`;
@@ -206,6 +347,7 @@ const TITLES: Record<View, string> = {
   movie: "Movies",
   series: "Series",
   favs: "Favorites",
+  appearance: "Appearance",
   account: "Account",
 };
 
@@ -217,8 +359,9 @@ async function setView(v: View) {
   $("view-title").textContent = TITLES[v];
   const hasCats = v === "live" || v === "movie" || v === "series";
   $("app").classList.toggle("no-cats", !hasCats);
-  $("search").classList.toggle("hidden", v === "account");
+  $("search").classList.toggle("hidden", v === "account" || v === "appearance");
 
+  if (v === "appearance") return renderAppearance();
   if (v === "account") return renderAccount();
   if (v === "favs") {
     items = favorites();
@@ -404,6 +547,182 @@ function renderAccount() {
     ["Server time zone", s.timezone ?? ""],
   ];
   $("list").innerHTML = `<div class="kv">${rows.map(([k, v]) => `<div>${esc(k)}</div><div>${esc(v)}</div>`).join("")}</div>`;
+}
+
+// ---------- Appearance view ----------
+
+function swatchHtml(theme: Theme, active: boolean, custom: boolean): string {
+  const v = theme.vars;
+  return `<button class="swatch ${active ? "active" : ""} ${custom ? "custom" : ""}" data-theme="${esc(theme.id)}" title="${esc(theme.name)}">
+    ${custom ? `<span class="del" data-del="${esc(theme.id)}" title="Delete">✕</span>` : ""}
+    <div class="preview" style="background:${esc(v.bg)}">
+      <div class="bar" style="background:${esc(v.accent)}"></div>
+      <div class="dots">
+        <span class="dot" style="background:${esc(v.panel)}"></span>
+        <span class="dot" style="background:${esc(v.text)}"></span>
+        <span class="dot" style="background:${esc(v.accent)}"></span>
+        <span class="dot" style="background:${esc(v.error)}"></span>
+      </div>
+    </div>
+    <div class="label"><span>${esc(theme.name)}</span>${active ? `<span class="check">✓</span>` : ""}</div>
+  </button>`;
+}
+
+function renderAppearance() {
+  $("cats").innerHTML = "";
+  $("more").classList.add("hidden");
+  setStatus("");
+  const active = currentThemeId();
+  const custom = customThemes();
+  const builtinHtml = BUILTIN_THEMES.map((t) => swatchHtml(t, t.id === active, false)).join("");
+  const customHtml = custom.map((t) => swatchHtml(t, t.id === active, true)).join("");
+
+  $("list").innerHTML = `
+    <div class="appearance">
+      <h3>Theme</h3>
+      <div class="theme-grid" id="builtin-grid">${builtinHtml}</div>
+
+      <h3>Your themes</h3>
+      <div class="theme-grid" id="custom-grid">${customHtml || `<p class="app-hint">None yet. Import a theme or export one of the built-ins to start from.</p>`}</div>
+      <div class="app-row">
+        <button class="app-btn primary" id="imp-file">Import theme…</button>
+        <button class="app-btn" id="imp-paste-toggle">Paste JSON</button>
+        <button class="app-btn" id="exp-theme">Export current</button>
+        <input type="file" id="imp-input" accept="application/json,.json" hidden />
+      </div>
+      <textarea class="app-paste hidden" id="imp-paste" placeholder='Paste theme JSON here, e.g. {"name":"My theme","scheme":"dark","vars":{"bg":"#101014", ...}}'></textarea>
+      <div class="app-row hidden" id="imp-paste-row"><button class="app-btn primary" id="imp-paste-add">Add theme</button></div>
+      <p class="app-hint" id="app-msg"></p>
+
+      <h3>Background image</h3>
+      <p class="app-hint">Set any photo as the app background. Panels turn to frosted glass over it.</p>
+      <div class="app-row">
+        <button class="app-btn primary" id="bg-file">Choose image…</button>
+        <button class="app-btn" id="bg-remove">Remove</button>
+        <input type="file" id="bg-input" accept="image/*" hidden />
+      </div>
+      <div class="bg-thumb ${document.body.classList.contains("has-bg") ? "show" : ""}" id="bg-thumb"></div>
+      <div class="bg-controls">
+        <label for="bg-dim-range">Dim</label>
+        <input type="range" id="bg-dim-range" min="0" max="85" value="${bgDim()}" />
+        <label for="bg-blur-range">Blur</label>
+        <input type="range" id="bg-blur-range" min="0" max="24" value="${bgBlur()}" />
+      </div>
+    </div>`;
+
+  const msg = (text: string, bad = false) => {
+    const el = $("app-msg");
+    el.textContent = text;
+    el.style.color = bad ? "var(--error)" : "var(--muted)";
+  };
+
+  // Theme selection + delete.
+  $("list").querySelectorAll<HTMLElement>("[data-theme]").forEach((el) =>
+    el.addEventListener("click", (ev) => {
+      if ((ev.target as HTMLElement).closest(".del")) return;
+      const theme = allThemes().find((x) => x.id === el.dataset.theme);
+      if (theme) {
+        applyTheme(theme);
+        renderAppearance();
+      }
+    }),
+  );
+  $("list").querySelectorAll<HTMLElement>("[data-del]").forEach((el) =>
+    el.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      deleteCustomTheme(el.dataset.del!);
+      renderAppearance();
+    }),
+  );
+
+  // Import a theme from a file.
+  const importFrom = (text: string) => {
+    let parsed: any;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return msg("That isn't valid JSON.", true);
+    }
+    const base = allThemes().find((x) => x.id === currentThemeId()) ?? BUILTIN_THEMES[0];
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    let added = 0;
+    let last: Theme | null = null;
+    for (const obj of list) {
+      const theme = normalizeTheme(obj, base);
+      if (theme) {
+        addCustomTheme(theme);
+        last = theme;
+        added++;
+      }
+    }
+    if (added && last) {
+      applyTheme(last);
+      renderAppearance();
+    } else {
+      msg("No usable theme found in that file.", true);
+    }
+  };
+
+  $("imp-file").addEventListener("click", () => $("imp-input").click());
+  $<HTMLInputElement>("imp-input").addEventListener("change", (ev) => {
+    const file = (ev.target as HTMLInputElement).files?.[0];
+    if (file) file.text().then(importFrom);
+  });
+  $("imp-paste-toggle").addEventListener("click", () => {
+    $("imp-paste").classList.toggle("hidden");
+    $("imp-paste-row").classList.toggle("hidden");
+  });
+  $("imp-paste-add").addEventListener("click", () => {
+    const text = $<HTMLTextAreaElement>("imp-paste").value.trim();
+    if (text) importFrom(text);
+  });
+  $("exp-theme").addEventListener("click", async () => {
+    const theme = allThemes().find((x) => x.id === currentThemeId()) ?? BUILTIN_THEMES[0];
+    const json = JSON.stringify({ name: theme.name, scheme: theme.scheme, vars: theme.vars }, null, 2);
+    try {
+      await navigator.clipboard.writeText(json);
+      msg("Current theme copied to clipboard as JSON.");
+    } catch {
+      $<HTMLTextAreaElement>("imp-paste").value = json;
+      $("imp-paste").classList.remove("hidden");
+      msg("Here's the theme JSON — copy it to share.");
+    }
+  });
+
+  // Background image.
+  $("bg-file").addEventListener("click", () => $("bg-input").click());
+  $<HTMLInputElement>("bg-input").addEventListener("change", async (ev) => {
+    const file = (ev.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    try {
+      const blob = await processImage(file);
+      await idbPut("bg", blob);
+      await applyBackground();
+      renderAppearance();
+    } catch {
+      msg("Couldn't use that image.", true);
+    }
+  });
+  $("bg-remove").addEventListener("click", async () => {
+    await idbPut("bg", null);
+    await applyBackground();
+    renderAppearance();
+  });
+  $<HTMLInputElement>("bg-dim-range").addEventListener("input", (ev) => {
+    store.set("bgDim", Number((ev.target as HTMLInputElement).value));
+    setBgVars();
+  });
+  $<HTMLInputElement>("bg-blur-range").addEventListener("input", (ev) => {
+    store.set("bgBlur", Number((ev.target as HTMLInputElement).value));
+    setBgVars();
+  });
+
+  // Fill the thumbnail from the current background, if any.
+  if (bgObjectUrl) {
+    const thumb = $("bg-thumb");
+    thumb.style.backgroundImage = `url("${bgObjectUrl}")`;
+    thumb.classList.add("show");
+  }
 }
 
 // ---------- Details: movies ----------
@@ -951,4 +1270,7 @@ video.addEventListener("loadstart", () => {
   if (resumeKey) liveIndex = -1;
 });
 
+// Apply the saved look before anything shows, then boot.
+applySavedTheme();
+applyBackground();
 startup();

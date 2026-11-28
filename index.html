@@ -7,6 +7,10 @@
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
+    <!-- Optional custom background image (behind everything) -->
+    <div id="bg-layer"></div>
+    <div id="bg-dim"></div>
+
     <!-- Sign in -->
     <section id="login" class="login hidden">
       <form id="login-form" class="login-card" autocomplete="off">
@@ -29,6 +33,7 @@
         <button class="nav" data-view="movie">Movies</button>
         <button class="nav" data-view="series">Series</button>
         <button class="nav" data-view="favs">Favorites</button>
+        <button class="nav" data-view="appearance">Appearance</button>
         <button class="nav" data-view="account">Account</button>
         <div class="spacer"></div>
         <button id="logout" class="nav subtle">Sign out</button>
