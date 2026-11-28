@@ -6,7 +6,7 @@ import { BUILTIN_THEMES, TOKEN_VARS, type Theme } from "./themes";
 // ---------- Types ----------
 
 type Kind = "live" | "movie" | "series";
-type View = Kind | "favs" | "appearance" | "account";
+type View = "home" | Kind | "favs" | "appearance" | "account";
 type Json = Record<string, any>;
 
 interface LoginResult {
@@ -264,10 +264,39 @@ function toggleFav(i: Item) {
 
 const posKey = (kind: Kind, id: string) => `pos:${accountKey}:${kind}:${id}`;
 
+// Watch history powers the "Continue Watching" row on Home.
+interface HistItem {
+  kind: Kind;
+  id: string;
+  name: string;
+  icon: string;
+  ext: string;
+  durationSecs: number;
+  position: number;
+  updatedAt: number;
+}
+const histKey = () => `hist:${accountKey}`;
+function history(): HistItem[] {
+  return store.get<HistItem[]>(histKey(), []);
+}
+function recordHistory(item: Item, durationSecs: number, position: number) {
+  if (!accountKey || position < 15) return;
+  const list = history().filter((h) => !(h.kind === item.kind && h.id === item.id));
+  list.unshift({
+    kind: item.kind, id: item.id, name: item.name, icon: item.icon, ext: item.ext,
+    durationSecs, position: Math.floor(position), updatedAt: Date.now(),
+  });
+  store.set(histKey(), list.slice(0, 40));
+}
+/** Items still in progress (not finished), newest first. */
+function continueWatching(): HistItem[] {
+  return history().filter((h) => h.position >= 20 && (!h.durationSecs || h.position < h.durationSecs * 0.95));
+}
+
 // ---------- App state ----------
 
 let session: LoginResult | null = null;
-let view: View = "live";
+let view: View = "home";
 let categoryId = ""; // "" = all
 let items: Item[] = [];
 let shown = 0;
@@ -331,9 +360,12 @@ $("logout").addEventListener("click", async () => {
 function enterApp(res: LoginResult) {
   session = res;
   accountKey = `${res.username}@${res.server}`;
+  const host = res.server.replace(/^https?:\/\//, "");
+  $("src-name").textContent = host.split(":")[0] || "Tuner";
+  $("src-sub").textContent = `Xtream · ${res.username}`;
   $("login").classList.add("hidden");
   $("app").classList.remove("hidden");
-  setView("live");
+  setView("home");
 }
 
 // ---------- Navigation ----------
@@ -343,6 +375,7 @@ document.querySelectorAll<HTMLButtonElement>(".nav[data-view]").forEach((b) =>
 );
 
 const TITLES: Record<View, string> = {
+  home: "Home",
   live: "Live TV",
   movie: "Movies",
   series: "Series",
@@ -354,16 +387,20 @@ const TITLES: Record<View, string> = {
 async function setView(v: View) {
   view = v;
   categoryId = "";
-  $<HTMLInputElement>("search").value = "";
+  if (v !== "movie" && v !== "series" && v !== "live") $<HTMLInputElement>("search").value = "";
   document.querySelectorAll(".nav[data-view]").forEach((b) => b.classList.toggle("active", (b as HTMLElement).dataset.view === v));
-  $("view-title").textContent = TITLES[v];
-  const hasCats = v === "live" || v === "movie" || v === "series";
-  $("app").classList.toggle("no-cats", !hasCats);
-  $("search").classList.toggle("hidden", v === "account" || v === "appearance");
+  stopHeroRotation();
 
+  const isHome = v === "home";
+  $("home").classList.toggle("hidden", !isHome);
+  $("browse").classList.toggle("hidden", isHome);
+  if (isHome) return renderHome();
+
+  $("view-title").textContent = TITLES[v];
   if (v === "appearance") return renderAppearance();
   if (v === "account") return renderAccount();
   if (v === "favs") {
+    $("cats").innerHTML = "";
     items = favorites();
     return renderList();
   }
@@ -431,7 +468,14 @@ function filtered(): Item[] {
 let searchTimer = 0;
 $("search").addEventListener("input", () => {
   clearTimeout(searchTimer);
-  searchTimer = window.setTimeout(renderList, 150);
+  searchTimer = window.setTimeout(() => {
+    // From Home (or Appearance/Account), searching jumps into Movies.
+    if (view !== "movie" && view !== "series" && view !== "live") {
+      if ($<HTMLInputElement>("search").value.trim()) setView("movie");
+      return;
+    }
+    renderList();
+  }, 180);
 });
 
 function renderList() {
@@ -526,6 +570,205 @@ function open(item: Item) {
   if (item.kind === "movie") return showMovie(item);
   return showSeries(item);
 }
+
+// ---------- Home ----------
+
+let heroTimer = 0;
+let heroItems: Item[] = [];
+let heroIndex = 0;
+const backdropCache = new Map<string, string>();
+// Registry of cards currently on the Home screen, keyed by a per-card id.
+let homeRegistry: Record<string, { item: Item; resume?: number; dur?: number }> = {};
+
+function stopHeroRotation() {
+  clearInterval(heroTimer);
+  heroTimer = 0;
+}
+
+/** Best wide image for the hero: backdrop if we can fetch one, else the poster. */
+async function heroBackdrop(item: Item): Promise<string> {
+  const key = `${item.kind}:${item.id}`;
+  if (backdropCache.has(key)) return backdropCache.get(key)!;
+  let url = item.icon;
+  try {
+    if (item.kind === "movie") {
+      const res = await xtream<Json>("get_vod_info", { vod_id: item.id });
+      const info = res?.info ?? {};
+      url = asArray(info.backdrop_path)[0] || info.movie_image || info.cover_big || item.icon;
+    } else if (item.kind === "series") {
+      const res = await xtream<Json>("get_series_info", { series_id: item.id });
+      const info = res?.info ?? {};
+      url = asArray(info.backdrop_path)[0] || info.cover || item.icon;
+    }
+  } catch {
+    /* fall back to poster */
+  }
+  backdropCache.set(key, url);
+  return url;
+}
+
+function heroMeta(item: Item): string[] {
+  const chips: string[] = [];
+  const sub = item.sub ?? "";
+  const starMatch = sub.match(/★\s*([\d.]+)/);
+  if (starMatch) chips.push(`★ ${starMatch[1]}`);
+  const year = sub.match(/\b(19|20)\d{2}\b/);
+  if (year) chips.push(year[0]);
+  chips.push(item.kind === "series" ? "Series" : "Movie");
+  return chips;
+}
+
+async function setHero(i: number) {
+  if (!heroItems.length) return;
+  heroIndex = (i + heroItems.length) % heroItems.length;
+  const item = heroItems[heroIndex];
+  const inner = document.getElementById("hero-inner");
+  const bg = document.getElementById("hero-bg");
+  const dots = document.getElementById("hero-dots");
+  if (!inner || !bg || !dots) return;
+
+  const chips = heroMeta(item);
+  const starChip = chips.find((c) => c.startsWith("★"));
+  const rest = chips.filter((c) => !c.startsWith("★"));
+  inner.innerHTML = `
+    <div class="hero-kicker">${esc((item.kind === "series" ? "Series" : "Movie"))} · Featured</div>
+    <h1 class="hero-title">${esc(item.name)}</h1>
+    <div class="hero-chips">
+      ${starChip ? `<span class="chip star">${esc(starChip)}</span>` : ""}
+      ${rest.map((c) => `<span class="chip">${esc(c)}</span>`).join("")}
+    </div>
+    <div class="hero-plot" id="hero-plot"></div>
+    <div class="hero-actions">
+      <button class="hero-btn play" id="hero-play">▶ Play</button>
+      <button class="hero-btn info" id="hero-info">Details</button>
+    </div>`;
+  dots.innerHTML = heroItems.map((_, j) => `<button class="${j === heroIndex ? "on" : ""}" data-dot="${j}"></button>`).join("");
+  dots.querySelectorAll<HTMLButtonElement>("[data-dot]").forEach((d) =>
+    d.addEventListener("click", () => {
+      stopHeroRotation();
+      setHero(Number(d.dataset.dot));
+    }),
+  );
+  document.getElementById("hero-play")?.addEventListener("click", () => open(item));
+  document.getElementById("hero-info")?.addEventListener("click", () => open(item));
+
+  // Backdrop (async) + plot.
+  const url = await heroBackdrop(item);
+  if (view === "home" && heroItems[heroIndex] === item) {
+    bg.style.backgroundImage = url ? `url("${proxied(url)}")` : "";
+  }
+}
+
+function homeCard(item: Item, opts: { wide?: boolean; resume?: number; dur?: number; live?: boolean; epg?: string } = {}): string {
+  const id = `h${Object.keys(homeRegistry).length}`;
+  homeRegistry[id] = { item, resume: opts.resume, dur: opts.dur };
+  const src = img(item.icon);
+  if (opts.live) {
+    return `<button class="hcard wide" data-card="${id}">
+      <div style="position:relative">
+        <span class="live-badge">LIVE</span>
+        ${src ? `<img class="logo" loading="lazy" src="${src}" alt="">` : `<div class="logo"></div>`}
+      </div>
+      <div class="cap">${esc(item.name)}</div>
+      <div class="sub">${esc(opts.epg ?? "")}</div>
+    </button>`;
+  }
+  const pct = opts.resume && opts.dur ? Math.min(100, (opts.resume / opts.dur) * 100) : 0;
+  return `<button class="hcard ${opts.wide ? "wide" : ""}" data-card="${id}">
+    ${src ? `<img class="poster" loading="lazy" src="${src}" alt="">` : `<div class="poster"></div>`}
+    ${pct ? `<div class="pbar"><span style="width:${pct.toFixed(0)}%"></span></div>` : ""}
+    <div class="cap">${esc(item.name)}</div>
+    ${item.sub ? `<div class="sub">${esc(item.sub)}</div>` : ""}
+  </button>`;
+}
+
+function homeRow(title: string, cardsHtml: string, count: number, seeAll?: View): string {
+  if (!count) return "";
+  return `<section class="hrow">
+    <div class="hrow-head">
+      <h3>${esc(title)}<span class="count">${count}</span></h3>
+      ${seeAll ? `<button class="see-all" data-seeall="${seeAll}">See all ›</button>` : ""}
+    </div>
+    <div class="hrow-track">${cardsHtml}</div>
+  </section>`;
+}
+
+async function renderHome() {
+  homeRegistry = {};
+  const host = $("home");
+  host.innerHTML = `<div class="hero"><div class="hero-bg" id="hero-bg"></div><div class="hero-inner" id="hero-inner"></div><div class="hero-dots" id="hero-dots"></div></div><div id="home-rows"><div class="home-empty">Loading…</div></div>`;
+
+  // Fetch the building blocks in parallel.
+  const [movies, series] = await Promise.all([
+    xtream<any[]>("get_vod_streams").then((r) => asArray(r).map((x) => toItem("movie", x))).catch(() => [] as Item[]),
+    xtream<any[]>("get_series").then((r) => asArray(r).map((x) => toItem("series", x))).catch(() => [] as Item[]),
+  ]);
+  if (view !== "home") return;
+
+  const recentMovies = [...movies].reverse().slice(0, 24);
+  const recentSeries = [...series].reverse().slice(0, 24);
+
+  const favs = favorites();
+  const favVod = favs.filter((f) => f.kind !== "live");
+  const favLive = favs.filter((f) => f.kind === "live");
+  const cont = continueWatching();
+  const contItems: Item[] = cont.map((h) => ({ kind: h.kind, id: h.id, name: h.name, icon: h.icon, ext: h.ext }));
+
+  // Hero: favorites first, else newest movies.
+  heroItems = (favVod.length ? favVod : recentMovies).slice(0, 6);
+  if (!heroItems.length) heroItems = recentSeries.slice(0, 6);
+
+  const rowsHtml =
+    homeRow("Continue Watching", cont.map((h, i) => homeCard(contItems[i], { wide: true, resume: h.position, dur: h.durationSecs })).join(""), cont.length) +
+    homeRow("Live now on your favorites", favLive.map((it) => homeCard(it, { live: true, epg: "Live" })).join(""), favLive.length, "live") +
+    homeRow("Your favorites", favVod.map((it) => homeCard(it)).join(""), favVod.length, "favs") +
+    homeRow("New movies", recentMovies.map((it) => homeCard(it)).join(""), recentMovies.length, "movie") +
+    homeRow("New series", recentSeries.map((it) => homeCard(it)).join(""), recentSeries.length, "series");
+
+  $("home-rows").innerHTML = rowsHtml || `<div class="home-empty">Nothing to show yet. Browse Movies or Live TV from the sidebar, and add favorites to fill your home screen.</div>`;
+
+  if (heroItems.length) {
+    setHero(0);
+    heroTimer = window.setInterval(() => setHero(heroIndex + 1), 9000);
+  }
+
+  // Fill live-favorite captions with now-playing from the EPG (best effort).
+  favLive.slice(0, 12).forEach(async (it) => {
+    try {
+      const res = await xtream<Json>("get_short_epg", { stream_id: it.id, limit: "1" });
+      const now = asArray(res?.epg_listings)[0];
+      if (!now) return;
+      const title = b64(now.title);
+      // Update the matching card's sub.
+      $("home").querySelectorAll<HTMLElement>("[data-card]").forEach((el) => {
+        const reg = homeRegistry[el.dataset.card!];
+        if (reg && reg.item.kind === "live" && reg.item.id === it.id) {
+          const sub = el.querySelector(".sub");
+          if (sub) sub.textContent = title;
+        }
+      });
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
+// Clicks anywhere on the Home screen.
+$("home").addEventListener("click", (ev) => {
+  const card = (ev.target as HTMLElement).closest<HTMLElement>("[data-card]");
+  if (card) {
+    const reg = homeRegistry[card.dataset.card!];
+    if (!reg) return;
+    if (reg.resume && reg.item.kind !== "live") {
+      playVod(reg.item, reg.item.name, reg.resume, reg.dur ?? 0);
+    } else {
+      open(reg.item);
+    }
+    return;
+  }
+  const seeAll = (ev.target as HTMLElement).closest<HTMLElement>("[data-seeall]");
+  if (seeAll) setView(seeAll.dataset.seeall as View);
+});
 
 // ---------- Account ----------
 
@@ -1029,6 +1272,7 @@ async function loadEpg(streamId: string) {
 /** Active video-on-demand playback. `offset` is the absolute second the current
  *  media source starts at (0 for direct play; the seek point when transcoding). */
 interface Vod {
+  item: Item;
   upstream: string;
   durationSecs: number;
   startAt: number;
@@ -1056,7 +1300,7 @@ function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
   resumeKey = posKey(item.kind, item.id);
   invoke<string>("stream_url", { kind: item.kind, id: item.id, ext: item.ext }).then((url) => {
     currentUpstream = url;
-    vod = { upstream: url, durationSecs, startAt, stage: "direct", offset: 0 };
+    vod = { item, upstream: url, durationSecs, startAt, stage: "direct", offset: 0 };
     // Try the webview's own decoder first; escalate on error OR on a stall.
     setNativeControls(true);
     video.src = proxied(url);
@@ -1153,6 +1397,7 @@ function saveResume() {
   if (!resumeKey) return;
   const t = currentVodTime();
   const dur = vod?.durationSecs || (isFinite(video.duration) ? video.duration : 0);
+  if (vod?.item && t >= 15) recordHistory(vod.item, dur, t); // powers Continue Watching
   if (!dur) {
     if (t >= 30) store.set(resumeKey, Math.floor(t));
     return;
@@ -1173,7 +1418,11 @@ video.addEventListener("timeupdate", () => {
     saveResume();
   }
 });
-video.addEventListener("ended", () => resumeKey && store.set(resumeKey, 0));
+video.addEventListener("ended", () => {
+  if (resumeKey) store.set(resumeKey, 0);
+  // Mark finished so it drops out of Continue Watching.
+  if (vod?.item && vod.durationSecs) recordHistory(vod.item, vod.durationSecs, vod.durationSecs);
+});
 
 // ---------- Custom controls (transcode mode) ----------
 
