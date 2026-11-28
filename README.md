@@ -1,78 +1,280 @@
 # Tuner
 
-A native desktop IPTV player for Windows and macOS. Sign in with any provider's
-Xtream Codes details (server URL, username, password) to browse and watch live
-TV, movies and series.
+A native desktop IPTV player for **Windows** and **macOS**. Sign in with any
+provider's Xtream Codes details (server URL, username, password) and browse and
+watch live TV, movies and series in a fast, lightweight app.
 
-Built with [Tauri 2](https://tauri.app): a Rust backend with an HTML/TypeScript UI.
+Built with [Tauri 2](https://tauri.app) — a Rust backend with an
+HTML/TypeScript UI, compiled to a small native binary that uses the operating
+system's own webview for rendering.
+
+> **Bring your own provider.** Tuner is a player, like VLC. It ships with no
+> channels, movies or playlists and is not affiliated with any content
+> provider. You supply your own Xtream Codes account; you are responsible for
+> ensuring you have the right to access whatever you connect it to.
+
+---
+
+## Contents
+
+- [Features](#features)
+- [Install](#install)
+- [Usage](#usage)
+- [Appearance](#appearance)
+- [Build from source](#build-from-source)
+- [How it works](#how-it-works)
+- [Project layout](#project-layout)
+- [Configuration](#configuration)
+- [Troubleshooting](#troubleshooting)
+- [Privacy & security](#privacy--security)
+- [License](#license)
+
+---
 
 ## Features
 
-- Live TV by category, with now/next programme info and channel zapping (PageUp / PageDown)
-- Movies and series with posters, details, seasons and episodes
-- In-app playback of formats the system can't decode (MKV, AC3/DTS audio, HEVC) via bundled ffmpeg
-- Resume where you left off in movies and episodes
-- Favorites and search
-- Appearance: 30 built-in themes, import/export custom themes (JSON), and set any image as a frosted-glass background
-- Password stored in the OS keychain (macOS Keychain / Windows Credential Manager)
-- "Open in VLC" as a last-resort fallback
+- **Live TV** organized by category, with now/next programme info from the EPG
+  and quick channel zapping (`PageUp` / `PageDown`).
+- **Movies & series** with posters, synopses, ratings, cast, and full
+  season/episode browsing.
+- **Plays the formats the system can't.** Files the webview can't decode on its
+  own — MKV containers, AC3/DTS audio, HEVC video — are transcoded on the fly by
+  a bundled **ffmpeg** and played in-app. See [Transcoding](#transcoding).
+- **Resume playback** on movies and episodes, picking up where you left off.
+- **Favorites and instant search** across any list.
+- **Appearance** — 30 built-in themes, import/export of custom themes as JSON,
+  and set any image as a frosted-glass background. See [Appearance](#appearance).
+- **Secure credential storage** — your password is kept in the OS keychain
+  (macOS Keychain / Windows Credential Manager), never in a plain-text file.
+- **"Open in VLC"** as a one-click fallback for anything that still won't play
+  in-app.
 
-## Getting the installers
+---
 
-Every push to `main` builds both apps on GitHub:
+## Install
 
-1. Open the **Actions** tab and click the latest **Build desktop apps** run.
-2. Download **Tuner-Windows** (`.exe` installer) or **Tuner-macOS** (`.dmg`) from *Artifacts* at the bottom.
+Every push to `main` builds both apps on GitHub Actions.
 
-**macOS first launch:** the app isn't code-signed, so macOS will block it the first
-time. Right-click Tuner in Applications → **Open** → **Open**. If macOS says the app
-is "damaged", run this once in Terminal and try again:
+1. Open the **Actions** tab, select the latest **Build desktop apps** run.
+2. Scroll to **Artifacts** at the bottom and download:
+   - **Tuner-Windows** — `.exe` (NSIS) and `.msi` installers.
+   - **Tuner-macOS** — a `.dmg` (Apple Silicon / arm64).
+
+### macOS first launch
+
+The app is not notarized with an Apple Developer certificate, so macOS
+quarantines it. After moving **Tuner** into *Applications*, run both commands
+once in Terminal:
 
 ```bash
 xattr -cr /Applications/Tuner.app
 ```
 
-**Windows first launch:** SmartScreen may show "Windows protected your PC". Click
-**More info** → **Run anyway**.
+```bash
+codesign --force --deep --sign - /Applications/Tuner.app
+```
 
-## Building it yourself
+The first removes the download quarantine; the second re-signs the app bundle
+ad-hoc, which also signs the bundled `ffmpeg` so Apple Silicon will run it. Then
+open Tuner normally.
 
-Requires [Rust](https://rustup.rs) and [Node.js](https://nodejs.org) 20+.
+> The prebuilt `.dmg` targets Apple Silicon. On an Intel Mac,
+> [build from source](#build-from-source).
+
+### Windows first launch
+
+SmartScreen may show "Windows protected your PC". Click **More info → Run
+anyway**. (The app is unsigned; this is expected for self-distributed builds.)
+
+---
+
+## Usage
+
+1. Launch Tuner. On first run you'll see the sign-in screen.
+2. Enter your **Server URL** (`http://host:port`, or just `host:port`), your
+   **Username** and **Password** — the Xtream Codes details from your provider.
+   Leave **Remember me** checked to be signed back in automatically next time.
+3. Use the sidebar to move between **Live TV**, **Movies**, **Series**,
+   **Favorites**, **Appearance** and **Account**.
+
+**Keyboard shortcuts (in the player):**
+
+| Key | Action |
+| --- | --- |
+| `Esc` | Close the player (or the open details panel) |
+| `f` | Toggle fullscreen |
+| `PageUp` / `PageDown` | Previous / next live channel |
+
+The **Account** screen shows your subscription status, expiry date, and
+connection limits as reported by the provider.
+
+---
+
+## Appearance
+
+Open **Appearance** in the sidebar to restyle the whole app.
+
+- **30 built-in themes**, light and dark — Ember, Midnight, Nord, Dracula,
+  Tokyo Night, Catppuccin (Mocha/Macchiato), Rosé Pine, Gruvbox, Solarized
+  (dark/light), One Dark, Monokai, Synthwave, Cyberpunk, Matrix, Vaporwave,
+  Gold Luxe, high-contrast and more. Click a swatch to apply it instantly.
+- **Custom themes** — **Import** a theme from a `.json` file or by pasting JSON,
+  **Export** the current theme to your clipboard to share, and delete your own
+  imports. A theme is just the nine color tokens:
+
+  ```json
+  {
+    "name": "My Theme",
+    "scheme": "dark",
+    "vars": {
+      "bg": "#0f121a",
+      "panel": "#161a25",
+      "panel2": "#1d2230",
+      "line": "#262c3c",
+      "text": "#e8eaf0",
+      "muted": "#8a91a5",
+      "accent": "#ff7a45",
+      "accentText": "#1a0d06",
+      "error": "#ff6b6b"
+    }
+  }
+  ```
+
+  `scheme` is `"dark"` or `"light"`. You can import a single object or an array
+  of them; missing tokens fall back to the active theme.
+- **Background image** — set any photo as the app background. The sidebar and
+  panels turn to frosted glass over it, with **Dim** and **Blur** sliders to
+  keep text readable. The image is downscaled on import and stored locally.
+
+All choices persist between launches and are applied before the first paint.
+
+---
+
+## Build from source
+
+Requires [Rust](https://rustup.rs) (stable) and [Node.js](https://nodejs.org)
+20 or newer. On Linux you'll also need Tauri's system dependencies
+(`webkit2gtk-4.1`, `gtk-3`, etc. — see the Tauri docs).
 
 ```bash
 npm install
 npm run tauri dev     # run with hot reload
-npm run tauri build   # produce an installer in src-tauri/target/release/bundle
+npm run tauri build   # produce installers in src-tauri/target/release/bundle
 ```
+
+For local builds, Tuner uses an `ffmpeg` found on your `PATH` (or at
+`$TUNER_FFMPEG`); in CI, a static `ffmpeg` is downloaded per platform and
+bundled into the app. Without ffmpeg available, playback of unsupported formats
+falls back to "Open in VLC".
+
+---
 
 ## How it works
 
-| Part | File |
+Tuner's UI runs in the system webview; a small Rust backend handles everything
+the webview can't do directly.
+
+### The local relay
+
+Providers don't send CORS headers and usually serve plain `http`, so the webview
+can't fetch streams or artwork itself. On startup the backend opens a relay on
+`127.0.0.1` on a random port, guarded by a random per-launch token. Every stream
+and image the UI loads goes through it. The relay adds CORS headers, forwards
+HTTP `Range` requests (for seeking), and rewrites HLS playlists so their
+segments are fetched back through the relay too.
+
+### Playback
+
+- **Live channels** play as HLS (`.m3u8`) via [hls.js](https://github.com/video-dev/hls.js),
+  falling back to MPEG-TS (`.ts`) via [mpegts.js](https://github.com/xqq/mpegts.js)
+  if HLS fails.
+- **Movies and episodes** play directly in the webview when the format allows;
+  otherwise they are transcoded (below).
+
+### Transcoding
+
+When a movie or episode is in a format the webview can't decode (MKV container,
+AC3/DTS audio, HEVC video), Tuner transcodes it on the fly with the bundled
+`ffmpeg` and serves it as **HLS** — an `.m3u8` playlist plus MPEG-TS segments in
+a local temp directory — played through hls.js, the same engine live TV uses.
+(This is deliberate: the macOS webview won't play a streamed MP4 from a pipe,
+but it plays HLS reliably.)
+
+ffmpeg reads the stream *through the local relay*, so it inherits the correct
+user-agent, redirect handling and TLS. Playback then escalates automatically:
+
+1. **Direct** — let the webview decode it.
+2. **Audio transcode** — copy the video untouched, re-encode only the audio to
+   AAC. Cheap, no video-quality loss; fixes the common MKV + AC3 case.
+3. **Full transcode** — re-encode the video to H.264 as well. Heavier on CPU;
+   used only when the video codec itself is unsupported (e.g. HEVC on Windows).
+4. **Open in VLC** — the final fallback.
+
+A stall watchdog handles the case where the webview silently hangs on an
+unsupported file instead of reporting an error, and the backend waits for the
+first HLS segment to exist before handing the playlist to the player so it never
+times out on a slow remote source. While transcoding, seeking restarts ffmpeg at
+the chosen position (a brief resync) and uses Tuner's own seek bar. If playback
+fails outright, the error panel surfaces ffmpeg's own output for diagnosis.
+
+### Credentials
+
+The server URL and username are written to the app config directory; the
+password is stored in the OS keychain. On launch Tuner restores the saved
+session automatically.
+
+---
+
+## Project layout
+
+| Area | File |
 | --- | --- |
-| Xtream API calls, login, stream URLs, ffmpeg resolution, open in VLC | `src-tauri/src/lib.rs` |
-| Local relay: CORS, Range, HLS rewriting, ffmpeg transcode endpoint | `src-tauri/src/proxy.rs` |
-| Saved login (keychain) | `src-tauri/src/store.rs` |
-| UI, player (hls.js / mpegts.js) | `src/main.ts`, `src/styles.css` |
+| Tauri commands: login/session, Xtream API proxy, stream URLs, ffmpeg resolution + diagnostics, open in VLC | `src-tauri/src/lib.rs` |
+| Local relay: byte proxy (CORS + Range), HLS playlist rewriting, ffmpeg HLS transcode (`hlsstart`/`hlsstop`/segment serving) | `src-tauri/src/proxy.rs` |
+| Saved login — config file + OS keychain | `src-tauri/src/store.rs` |
+| UI, navigation, player, transcode fallback, Appearance | `src/main.ts` |
+| 30 built-in themes and the design-token definitions | `src/themes.ts` |
+| Markup and styles | `index.html`, `src/styles.css` |
+| Cross-platform build + ffmpeg bundling | `.github/workflows/build.yml` |
 
-Providers don't send CORS headers and usually serve plain http, so the webview
-can't load streams directly. The Rust side runs a small relay on `127.0.0.1`
-(locked with a random per-launch token) that fetches streams and images on the
-app's behalf.
+---
 
-Live channels play as HLS (`.m3u8`) and fall back to MPEG-TS (`.ts`) if HLS
-fails. Movies play directly in the webview when the format allows.
+## Configuration
 
-**Transcoding.** When a movie or episode is in a format the system webview can't
-decode (MKV container, AC3/DTS audio, HEVC video), the app routes it through a
-bundled `ffmpeg` and repackages it on the fly into fragmented MP4. It first tries
-copying the video and only converting audio to AAC (cheap, no quality loss), and
-falls back to a full H.264 transcode only when the video codec itself is
-unsupported (heavier on CPU). While transcoding, seeking restarts ffmpeg at the
-new position, so scrubbing has a brief resync and uses the app's own seek bar
-rather than the native one. If ffmpeg is missing or can't play it, "Open in VLC"
-remains as a fallback.
+| Variable | Purpose |
+| --- | --- |
+| `TUNER_FFMPEG` | Absolute path to an `ffmpeg` binary to use instead of the bundled/`PATH` one. |
 
-`ffmpeg` is fetched per-platform by the GitHub Actions build (`ffmpeg-static`)
-and bundled as an app resource. For a local `npm run tauri build`, the app uses
-`ffmpeg` from your `PATH` (or `$TUNER_FFMPEG`) if present. The prebuilt macOS
-`.dmg` is Apple Silicon (arm64); on an Intel Mac, build locally.
+---
+
+## Troubleshooting
+
+- **"Tuner is damaged and can't be opened" (macOS).** Gatekeeper quarantine. Run
+  the two commands in [macOS first launch](#macos-first-launch).
+- **macOS asks for Keychain access on first sign-in.** Expected — Tuner is
+  storing your password securely. Choose **Always Allow**.
+- **A movie won't play / "This video couldn't be played in the app".** The error
+  panel lists whether ffmpeg was found, the paths tried, and ffmpeg's last
+  output. If ffmpeg wasn't found, confirm you ran the macOS `codesign` step
+  (it signs the bundled ffmpeg) or that an `ffmpeg` is on your `PATH` for local
+  builds. HEVC content needs the heavier full transcode and more CPU.
+- **Intel Mac.** The prebuilt `.dmg` is Apple Silicon only; build from source.
+
+---
+
+## Privacy & security
+
+- Tuner has no analytics or telemetry.
+- Your password lives in the OS keychain, not in any file Tuner writes.
+- The local relay binds to `127.0.0.1` only and rejects any request without the
+  random token minted for that launch, so other local software can't use it.
+- Your credentials are sent only to the provider server you enter.
+
+---
+
+## License
+
+No license is currently set. If you intend to share or distribute this project,
+add one (e.g. MIT). Third-party components retain their own licenses: Tauri
+(MIT/Apache-2.0), hls.js (Apache-2.0), mpegts.js (Apache-2.0), and ffmpeg
+(LGPL/GPL depending on the build).
