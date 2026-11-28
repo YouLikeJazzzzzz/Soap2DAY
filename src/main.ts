@@ -24,6 +24,8 @@ interface Item {
   ext: string; // container extension for movies
   num?: string;
   sub?: string;
+  categoryId?: string;
+  adult?: boolean;
 }
 
 // ---------- Helpers ----------
@@ -64,6 +66,8 @@ const hhmm = (unixSecs: number) =>
   new Date(unixSecs * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 function toItem(kind: Kind, r: Json): Item {
+  const adult = String(r.is_adult ?? "") === "1" || r.is_adult === true;
+  const categoryId = r.category_id != null ? String(r.category_id) : undefined;
   if (kind === "series") {
     return {
       kind,
@@ -71,6 +75,8 @@ function toItem(kind: Kind, r: Json): Item {
       name: r.name ?? "",
       icon: r.cover ?? "",
       ext: "",
+      categoryId,
+      adult,
       sub: [String(r.releaseDate ?? r.release_date ?? "").slice(0, 4), r.rating ? `★ ${r.rating}` : ""].filter(Boolean).join(" · "),
     };
   }
@@ -81,8 +87,53 @@ function toItem(kind: Kind, r: Json): Item {
     icon: r.stream_icon ?? "",
     ext: r.container_extension ?? "mp4",
     num: r.num != null ? String(r.num) : undefined,
+    categoryId,
+    adult,
     sub: kind === "movie" && r.rating ? `★ ${r.rating}` : undefined,
   };
+}
+
+// ---------- Adult-content filter ----------
+
+const ADULT_RE = /(^|[^a-z])(xxx|porn|p0rn|adult|adults|18\+|\+18|18 ?plus|nsfw|hardcore|eroti|sex|naked|nude|playboy|brazzers|onlyfans|hentai|camgirl|fetish)([^a-z]|$)/i;
+// Category keys ("kind:category_id") known to be adult, filled as categories load.
+const adultCats = new Set<string>();
+let adultCatsReady = false;
+
+function hideAdult(): boolean {
+  return store.get<boolean>("hideAdult", true); // default ON
+}
+
+function markAdultCategories(kind: Kind, cats: any[]) {
+  for (const c of cats) {
+    if (ADULT_RE.test(String(c.category_name ?? ""))) adultCats.add(`${kind}:${c.category_id}`);
+  }
+}
+
+/** Loads all category lists once so adult filtering works on Home too. */
+async function ensureAdultCategories() {
+  if (adultCatsReady) return;
+  adultCatsReady = true;
+  const jobs: [Kind, string][] = [
+    ["live", "get_live_categories"],
+    ["movie", "get_vod_categories"],
+    ["series", "get_series_categories"],
+  ];
+  await Promise.all(
+    jobs.map(([kind, action]) =>
+      xtream(action).then((r) => markAdultCategories(kind, asArray(r))).catch(() => {}),
+    ),
+  );
+}
+
+function isAdult(item: Item): boolean {
+  if (item.adult) return true;
+  if (item.categoryId && adultCats.has(`${item.kind}:${item.categoryId}`)) return true;
+  return ADULT_RE.test(item.name);
+}
+
+function dropAdult(list: Item[]): Item[] {
+  return hideAdult() ? list.filter((i) => !isAdult(i)) : list;
 }
 
 // ---------- Local state (favorites, resume points) ----------
@@ -414,10 +465,12 @@ async function loadCategories(kind: Kind) {
   cats.innerHTML = `<div class="status">Loading…</div>`;
   try {
     const list = asArray(await xtream(action));
+    markAdultCategories(kind, list);
     if (view !== kind) return;
+    const visible = hideAdult() ? list.filter((c) => !ADULT_RE.test(String(c.category_name ?? ""))) : list;
     cats.innerHTML =
       `<button class="cat active" data-id="">All</button>` +
-      list.map((c) => `<button class="cat" data-id="${esc(c.category_id)}" title="${esc(c.category_name)}">${esc(c.category_name)}</button>`).join("");
+      visible.map((c) => `<button class="cat" data-id="${esc(c.category_id)}" title="${esc(c.category_name)}">${esc(c.category_name)}</button>`).join("");
   } catch (e) {
     cats.innerHTML = `<div class="error">${esc(e)}</div>`;
   }
@@ -461,8 +514,9 @@ function setStatus(msg: string, isError = false) {
 // ---------- Rendering ----------
 
 function filtered(): Item[] {
+  const base = dropAdult(items);
   const q = $<HTMLInputElement>("search").value.trim().toLowerCase();
-  return q ? items.filter((i) => i.name.toLowerCase().includes(q)) : items;
+  return q ? base.filter((i) => i.name.toLowerCase().includes(q)) : base;
 }
 
 let searchTimer = 0;
@@ -663,11 +717,13 @@ function homeCard(item: Item, opts: { wide?: boolean; resume?: number; dur?: num
   const id = `h${Object.keys(homeRegistry).length}`;
   homeRegistry[id] = { item, resume: opts.resume, dur: opts.dur };
   const src = img(item.icon);
+  const playOv = `<span class="play-ov"><svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span>`;
   if (opts.live) {
-    return `<button class="hcard wide" data-card="${id}">
-      <div style="position:relative">
+    return `<button class="hcard wide live" data-card="${id}">
+      <div class="thumb">
         <span class="live-badge">LIVE</span>
         ${src ? `<img class="logo" loading="lazy" src="${src}" alt="">` : `<div class="logo"></div>`}
+        ${playOv}
       </div>
       <div class="cap">${esc(item.name)}</div>
       <div class="sub">${esc(opts.epg ?? "")}</div>
@@ -675,8 +731,11 @@ function homeCard(item: Item, opts: { wide?: boolean; resume?: number; dur?: num
   }
   const pct = opts.resume && opts.dur ? Math.min(100, (opts.resume / opts.dur) * 100) : 0;
   return `<button class="hcard ${opts.wide ? "wide" : ""}" data-card="${id}">
-    ${src ? `<img class="poster" loading="lazy" src="${src}" alt="">` : `<div class="poster"></div>`}
-    ${pct ? `<div class="pbar"><span style="width:${pct.toFixed(0)}%"></span></div>` : ""}
+    <div class="thumb">
+      ${src ? `<img class="poster" loading="lazy" src="${src}" alt="">` : `<div class="poster"></div>`}
+      ${pct ? `<div class="pbar"><span style="width:${pct.toFixed(0)}%"></span></div>` : ""}
+      ${playOv}
+    </div>
     <div class="cap">${esc(item.name)}</div>
     ${item.sub ? `<div class="sub">${esc(item.sub)}</div>` : ""}
   </button>`;
@@ -689,7 +748,11 @@ function homeRow(title: string, cardsHtml: string, count: number, seeAll?: View)
       <h3>${esc(title)}<span class="count">${count}</span></h3>
       ${seeAll ? `<button class="see-all" data-seeall="${seeAll}">See all ›</button>` : ""}
     </div>
-    <div class="hrow-track">${cardsHtml}</div>
+    <div class="hrow-wrap">
+      <button class="row-arrow left" data-scroll="-1" aria-label="Scroll left">‹</button>
+      <div class="hrow-track">${cardsHtml}</div>
+      <button class="row-arrow right" data-scroll="1" aria-label="Scroll right">›</button>
+    </div>
   </section>`;
 }
 
@@ -698,20 +761,24 @@ async function renderHome() {
   const host = $("home");
   host.innerHTML = `<div class="hero"><div class="hero-bg" id="hero-bg"></div><div class="hero-inner" id="hero-inner"></div><div class="hero-dots" id="hero-dots"></div></div><div id="home-rows"><div class="home-empty">Loading…</div></div>`;
 
-  // Fetch the building blocks in parallel.
+  // Fetch the building blocks in parallel (categories too, for adult filtering).
   const [movies, series] = await Promise.all([
     xtream<any[]>("get_vod_streams").then((r) => asArray(r).map((x) => toItem("movie", x))).catch(() => [] as Item[]),
     xtream<any[]>("get_series").then((r) => asArray(r).map((x) => toItem("series", x))).catch(() => [] as Item[]),
+    ensureAdultCategories(),
   ]);
   if (view !== "home") return;
 
-  const recentMovies = [...movies].reverse().slice(0, 24);
-  const recentSeries = [...series].reverse().slice(0, 24);
+  const recentMovies = dropAdult([...movies].reverse()).slice(0, 24);
+  const recentSeries = dropAdult([...series].reverse()).slice(0, 24);
 
   const favs = favorites();
-  const favVod = favs.filter((f) => f.kind !== "live");
-  const favLive = favs.filter((f) => f.kind === "live");
-  const cont = continueWatching();
+  const favVod = dropAdult(favs.filter((f) => f.kind !== "live"));
+  const favLive = dropAdult(favs.filter((f) => f.kind === "live"));
+  const cont = continueWatching().filter((h) => {
+    const it: Item = { kind: h.kind, id: h.id, name: h.name, icon: h.icon, ext: h.ext };
+    return !hideAdult() || !isAdult(it);
+  });
   const contItems: Item[] = cont.map((h) => ({ kind: h.kind, id: h.id, name: h.name, icon: h.icon, ext: h.ext }));
 
   // Hero: favorites first, else newest movies.
@@ -764,6 +831,12 @@ $("home").addEventListener("click", (ev) => {
     } else {
       open(reg.item);
     }
+    return;
+  }
+  const arrow = (ev.target as HTMLElement).closest<HTMLElement>("[data-scroll]");
+  if (arrow) {
+    const track = arrow.parentElement?.querySelector<HTMLElement>(".hrow-track");
+    if (track) track.scrollBy({ left: Number(arrow.dataset.scroll) * track.clientWidth * 0.85, behavior: "smooth" });
     return;
   }
   const seeAll = (ev.target as HTMLElement).closest<HTMLElement>("[data-seeall]");
@@ -822,6 +895,15 @@ function renderAppearance() {
 
   $("list").innerHTML = `
     <div class="appearance">
+      <h3>Content</h3>
+      <label class="switch-row">
+        <span>
+          <span class="switch-title">Hide adult content</span>
+          <span class="switch-sub">Filters out adult categories and titles across Home, Movies, Series and Live.</span>
+        </span>
+        <span class="switch ${hideAdult() ? "on" : ""}" id="adult-switch"><span class="knob"></span></span>
+      </label>
+
       <h3>Theme</h3>
       <div class="theme-grid" id="builtin-grid">${builtinHtml}</div>
 
@@ -858,6 +940,12 @@ function renderAppearance() {
     el.textContent = text;
     el.style.color = bad ? "var(--error)" : "var(--muted)";
   };
+
+  // Adult-content switch.
+  $("adult-switch").addEventListener("click", () => {
+    store.set("hideAdult", !hideAdult());
+    $("adult-switch").classList.toggle("on", hideAdult());
+  });
 
   // Theme selection + delete.
   $("list").querySelectorAll<HTMLElement>("[data-theme]").forEach((el) =>
