@@ -106,6 +106,19 @@
         <button id="t-full" title="Fullscreen">⛶</button>
       </div>
       <div id="p-error" class="p-error hidden"></div>
+
+      <!-- Left-edge hotspot opens the browse drawer without leaving the player. -->
+      <div id="p-edge" class="p-edge" title="Browse (L)"><span class="p-edge-grip"></span></div>
+      <!-- In-player browse: channels for live; season tabs + episodes for series. -->
+      <aside id="p-browse" class="p-browse hidden">
+        <div class="pb-head">
+          <span id="pb-title" class="pb-title"></span>
+          <button id="pb-close" class="pb-close" title="Close (Esc)">✕</button>
+        </div>
+        <input id="pb-search" class="pb-search" type="search" placeholder="Search…" autocomplete="off" />
+        <div id="pb-tabs" class="pb-tabs"></div>
+        <div id="pb-body" class="pb-body"></div>
+      </aside>
     </div>
 
     <div id="toast" class="toast hidden"></div>

@@ -1446,6 +1446,22 @@ const fmtDur = (secs: number) => {
   return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
 };
 
+// ---------- In-player browse drawer (L / left edge) ----------
+// Lets you switch channels or episodes without leaving the fullscreen player.
+type BrowseCtx =
+  | { kind: "live" }
+  | {
+      kind: "series";
+      info: Json;
+      bySeason: Map<string, Json[]>;
+      seasons: string[];
+      source?: string;
+      seriesName: string;
+      season: string;
+    };
+let browseCtx: BrowseCtx | null = null;
+let browseOpen = false;
+
 // ---------- Details: series ----------
 
 async function showSeries(item: Item) {
@@ -1508,7 +1524,9 @@ async function showSeries(item: Item) {
     $("eps").querySelectorAll<HTMLButtonElement>(".ep").forEach((b) =>
       b.addEventListener("click", () => {
         const idx = eps.findIndex((x) => String(x.id) === b.dataset.ep);
-        if (idx >= 0) playFromQueue(queue, idx);
+        if (idx < 0) return;
+        browseCtx = { kind: "series", info, bySeason, seasons, source: item.source, seriesName: info.name || item.name, season: s };
+        playFromQueue(queue, idx);
       }),
     );
   };
@@ -1584,6 +1602,8 @@ function openPlayer(title: string) {
   video.controls = true;
   $("tbar").classList.add("hidden");
   $("player").classList.remove("hidden");
+  closeBrowse();
+  updateBrowseAffordance();
   if (settings().rememberVolume) {
     const v = store.get<number>("volume", 1);
     video.volume = Math.min(1, Math.max(0, v));
@@ -1598,7 +1618,136 @@ video.addEventListener("volumechange", () => {
 function closePlayer() {
   saveResume();
   stopPlayback();
+  closeBrowse();
+  browseCtx = null;
   $("player").classList.add("hidden");
+}
+
+// ---------- In-player browse drawer ----------
+
+function playerFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else $("player").requestFullscreen().catch(() => {});
+}
+
+function browseAvailable(): boolean {
+  if (!browseCtx) return false;
+  if (browseCtx.kind === "live") return liveList.length > 1;
+  return browseCtx.seasons.length > 0;
+}
+
+function updateBrowseAffordance() {
+  $("player").classList.toggle("has-browse", browseAvailable());
+}
+
+function openBrowse() {
+  if (!browseAvailable()) return;
+  browseOpen = true;
+  $("p-browse").classList.remove("hidden");
+  $("player").classList.add("browsing");
+  const s = $<HTMLInputElement>("pb-search");
+  s.value = "";
+  renderBrowse("");
+  setTimeout(() => s.focus(), 30);
+}
+
+function closeBrowse() {
+  browseOpen = false;
+  $("p-browse").classList.add("hidden");
+  $("player").classList.remove("browsing");
+}
+
+function toggleBrowse() {
+  browseOpen ? closeBrowse() : openBrowse();
+}
+
+function sortedEps(eps: Json[]): Json[] {
+  return eps.slice().sort((a, b) => Number(a.episode_num) - Number(b.episode_num));
+}
+
+function renderBrowse(q: string) {
+  if (!browseCtx) return;
+  const needle = q.trim().toLowerCase();
+  const body = $("pb-body");
+
+  if (browseCtx.kind === "live") {
+    $("pb-title").textContent = "Channels";
+    $("pb-tabs").innerHTML = "";
+    const cur = liveList[liveIndex];
+    const rows = liveList.filter((c) => !needle || c.name.toLowerCase().includes(needle) || (c.num ?? "").includes(needle));
+    body.innerHTML = rows.length
+      ? rows
+          .map((c) => {
+            const active = cur && c.id === cur.id && c.source === cur.source;
+            const ic = img(c.icon);
+            return `<button class="pb-row${active ? " active" : ""}" data-live="${esc(c.id)}" data-src="${esc(c.source ?? "")}">
+              <span class="pb-ic">${ic ? `<img src="${ic}" alt="" loading="lazy">` : esc(c.num ?? "")}</span>
+              <span class="pb-name"><b>${esc(c.name)}</b></span></button>`;
+          })
+          .join("")
+      : `<p class="pb-empty">No channels match.</p>`;
+    body.querySelectorAll<HTMLButtonElement>(".pb-row").forEach((b) =>
+      b.addEventListener("click", () => {
+        const next = liveList.find((c) => c.id === b.dataset.live && (c.source ?? "") === b.dataset.src);
+        if (next) {
+          closeBrowse();
+          playLive(next);
+        }
+      }),
+    );
+    return;
+  }
+
+  // Series: season tabs + episode list with artwork and progress.
+  const ctx = browseCtx;
+  $("pb-title").textContent = ctx.seriesName;
+  $("pb-tabs").innerHTML = ctx.seasons
+    .map((s) => `<button class="pb-tab${s === ctx.season ? " active" : ""}" data-season="${esc(s)}">S${esc(s)}</button>`)
+    .join("");
+  $("pb-tabs")
+    .querySelectorAll<HTMLButtonElement>(".pb-tab")
+    .forEach((b) =>
+      b.addEventListener("click", () => {
+        ctx.season = b.dataset.season!;
+        renderBrowse($<HTMLInputElement>("pb-search").value);
+      }),
+    );
+
+  const all = sortedEps(ctx.bySeason.get(ctx.season) ?? []);
+  const eps = all.filter(
+    (e) => !needle || String(e.title).toLowerCase().includes(needle) || String(e.episode_num).includes(needle),
+  );
+  const curId = vod?.item.id;
+  body.innerHTML = eps.length
+    ? eps
+        .map((e) => {
+          const saved = store.get<number>(posKey("series", String(e.id), ctx.source), 0);
+          const dur = durSecs(e.info?.duration_secs, e.info?.duration);
+          const pct = dur && saved ? Math.min(100, Math.round((saved / dur) * 100)) : 0;
+          const art = img(e.info?.movie_image || e.info?.cover_big || ctx.info.cover);
+          const active = String(e.id) === curId;
+          return `<button class="pb-row ep${active ? " active" : ""}" data-ep="${esc(e.id)}">
+            <span class="pb-art">${art ? `<img src="${art}" alt="" loading="lazy">` : ""}${active ? `<span class="pb-now">▶</span>` : ""}</span>
+            <span class="pb-name"><b>${esc(e.episode_num)}. ${esc(e.title)}</b>
+              <span class="pb-sub">${esc(e.info?.duration ?? "")}${saved ? " · resume" : ""}</span>
+              ${pct ? `<span class="pb-bar"><i style="width:${pct}%"></i></span>` : ""}</span></button>`;
+        })
+        .join("")
+    : `<p class="pb-empty">No episodes.</p>`;
+
+  const queue: QueueEntry[] = all.map((e) => ({
+    item: { kind: "series" as Kind, id: String(e.id), name: e.title, icon: "", ext: e.container_extension || "mp4", source: ctx.source },
+    title: `${ctx.seriesName} · S${ctx.season}E${e.episode_num}`,
+    dur: durSecs(e.info?.duration_secs, e.info?.duration),
+  }));
+  body.querySelectorAll<HTMLButtonElement>(".pb-row.ep").forEach((b) =>
+    b.addEventListener("click", () => {
+      const idx = all.findIndex((x) => String(x.id) === b.dataset.ep);
+      if (idx < 0) return;
+      closeBrowse();
+      playFromQueue(queue, idx);
+    }),
+  );
 }
 
 function showError(msg: string) {
@@ -1641,7 +1790,8 @@ function liveFormats(): string[] {
 
 async function playLive(item: Item) {
   liveList = filtered().filter((i) => i.kind === "live");
-  liveIndex = liveList.findIndex((i) => i.id === item.id);
+  liveIndex = liveList.findIndex((i) => i.id === item.id && i.source === item.source);
+  browseCtx = { kind: "live" };
   openPlayer(item.name);
   stopPlayback();
 
@@ -1759,6 +1909,7 @@ function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
     playQueue = [];
     playQueueIdx = -1;
   }
+  if (item.kind === "movie") browseCtx = null;
   openPlayer(title);
   stopPlayback();
   resumeKey = posKey(item.kind, item.id, item.source);
@@ -1960,18 +2111,26 @@ document.querySelectorAll<HTMLButtonElement>("[data-close]").forEach((b) =>
   b.addEventListener("click", () => (b.dataset.close === "player" ? closePlayer() : closeDetails())),
 );
 
+// In-player browse drawer: open from the left edge, close button, live search.
+$("p-edge").addEventListener("click", openBrowse);
+$("pb-close").addEventListener("click", closeBrowse);
+$<HTMLInputElement>("pb-search").addEventListener("input", () => renderBrowse($<HTMLInputElement>("pb-search").value));
+
 document.addEventListener("keydown", (ev) => {
   const playerOpen = !$("player").classList.contains("hidden");
+  const typing = ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement;
   if (ev.key === "Escape") {
+    if (playerOpen && browseOpen) return closeBrowse(); // close the drawer, stay fullscreen
     if (document.fullscreenElement) return;
     if (playerOpen) closePlayer();
     else closeDetails();
     return;
   }
-  if (!playerOpen) return;
-  if (ev.key === "f") {
-    if (document.fullscreenElement) document.exitFullscreen();
-    else video.requestFullscreen().catch(() => {});
+  if (!playerOpen || typing) return;
+  if (ev.key === "f") playerFullscreen();
+  if (ev.key === "l" || ev.key === "L") {
+    ev.preventDefault();
+    toggleBrowse();
   }
   // Channel zapping for live TV
   if (liveIndex >= 0 && (ev.key === "PageUp" || ev.key === "PageDown")) {
