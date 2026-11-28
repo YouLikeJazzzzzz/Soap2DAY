@@ -1,10 +1,12 @@
 name: Release
 
-# Builds signed installers + auto-update artifacts and attaches them to the
-# GitHub Release whenever you publish a release in the GitHub UI.
+# Builds signed installers + auto-update artifacts and publishes them to a
+# GitHub Release. Fires when a NEW version tag is pushed — which is what
+# happens when you publish a release with a new tag in the UI. Always use a new
+# version number; re-using an existing tag won't trigger a build.
 on:
-  release:
-    types: [published]
+  push:
+    tags: ["v*"]
 
 jobs:
   release:
@@ -12,6 +14,9 @@ jobs:
       contents: write
     strategy:
       fail-fast: false
+      # Upload one platform at a time so the two jobs never race on the shared
+      # latest.json (which previously dropped the macOS updater payload).
+      max-parallel: 1
       matrix:
         include:
           - platform: macos-latest
