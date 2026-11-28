@@ -1,0 +1,63 @@
+name: Release
+
+# Builds signed installers + auto-update artifacts and publishes them to the
+# GitHub Release when you push a version tag (e.g. v0.6.0).
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  release:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: --target aarch64-apple-darwin
+            targets: aarch64-apple-darwin
+          - platform: windows-latest
+            args: ""
+            targets: ""
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - name: Bundle ffmpeg
+        shell: bash
+        run: |
+          npm i ffmpeg-static@5.2.0 --no-save
+          node -e "const p=require('ffmpeg-static'),fs=require('fs'),P=require('path');const d='src-tauri/resources/ffmpeg';fs.mkdirSync(d,{recursive:true});const dst=P.join(d,process.platform==='win32'?'ffmpeg.exe':'ffmpeg');fs.copyFileSync(p,dst);console.log('ffmpeg ->',dst)"
+          if [ "$RUNNER_OS" != "Windows" ]; then chmod +x src-tauri/resources/ffmpeg/ffmpeg; fi
+          if [ "$RUNNER_OS" == "macOS" ]; then codesign --force --sign - src-tauri/resources/ffmpeg/ffmpeg; fi
+
+      - name: Build, sign and publish release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: ${{ github.ref_name }}
+          releaseBody: "Download the installer for your platform below. The app auto-updates to future releases."
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}

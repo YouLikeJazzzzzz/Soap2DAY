@@ -1,10 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
+import { check as checkUpdate, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 import Hls from "hls.js";
 import mpegts from "mpegts.js";
 import { BUILTIN_THEMES, TOKEN_VARS, type Theme } from "./themes";
-
-const REPO = "YouLikeJazzzzzz/soap2day";
 
 // ---------- Types ----------
 
@@ -217,29 +217,16 @@ function toast(msg: string) {
 }
 
 let appVersion = "0.0.0";
-
-/** Compares dotted versions; returns >0 if a is newer than b. */
-function cmpVer(a: string, b: string): number {
-  const pa = a.split(".").map((n) => parseInt(n, 10) || 0);
-  const pb = b.split(".").map((n) => parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) {
-    if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0);
-  }
-  return 0;
-}
+let pendingUpdate: Update | null = null;
 
 async function checkForUpdates(manual = false) {
   try {
-    const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
-      headers: { Accept: "application/vnd.github+json" },
-    });
-    if (!res.ok) throw new Error(String(res.status));
-    const rel = await res.json();
-    const latest = String(rel.tag_name ?? "").replace(/^v/i, "");
-    if (latest && cmpVer(latest, appVersion) > 0) {
-      $("update-text").textContent = `Update available — v${latest} (you have v${appVersion})`;
+    const update = await checkUpdate();
+    if (update) {
+      pendingUpdate = update;
+      $("update-text").textContent = `Update available — v${update.version} (you have v${appVersion})`;
+      $("update-get").textContent = "Update & restart";
       $("update-banner").classList.remove("hidden");
-      $("update-get").onclick = () => invoke("open_url", { url: String(rel.html_url) }).catch(() => {});
     } else if (manual) {
       toast(`You're on the latest version (v${appVersion}).`);
     }
@@ -248,6 +235,32 @@ async function checkForUpdates(manual = false) {
   }
 }
 
+/** Downloads and installs the pending update, then relaunches. */
+async function installUpdate() {
+  if (!pendingUpdate) return;
+  const btn = $<HTMLButtonElement>("update-get");
+  btn.disabled = true;
+  let total = 0;
+  let got = 0;
+  try {
+    await pendingUpdate.downloadAndInstall((ev) => {
+      if (ev.event === "Started") total = ev.data.contentLength ?? 0;
+      else if (ev.event === "Progress") {
+        got += ev.data.chunkLength;
+        const pct = total ? Math.round((got / total) * 100) : 0;
+        $("update-text").textContent = `Downloading update… ${pct}%`;
+      } else if (ev.event === "Finished") {
+        $("update-text").textContent = "Installing… the app will restart.";
+      }
+    });
+    await relaunch();
+  } catch (e) {
+    $("update-text").textContent = `Update failed: ${esc(String(e))}`;
+    btn.disabled = false;
+  }
+}
+
+$("update-get").addEventListener("click", installUpdate);
 $("update-dismiss").addEventListener("click", () => $("update-banner").classList.add("hidden"));
 
 // ---------- Appearance: themes & background ----------
