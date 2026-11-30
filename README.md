@@ -37,6 +37,15 @@ system's own webview for rendering.
   and quick channel zapping (`PageUp` / `PageDown`).
 - **Movies & series** with posters, synopses, ratings, cast, and full
   season/episode browsing.
+- **In-player browse.** Press `L` or use the left edge of the video to open a
+  searchable list without leaving the player — channels for live TV, or season
+  tabs and an episode list (with artwork and watch progress) for series. Picking
+  a channel or episode keeps the player fullscreen.
+- **Multiple servers at once.** Add more Xtream accounts in Settings and Tuner
+  merges their live, movie and series libraries into one. Each source keeps its
+  own favorites and resume positions.
+- **Signed auto-updates.** New versions are detected, downloaded and installed
+  from inside the app.
 - **Plays the formats the system can't.** Files the webview can't decode on its
   own — MKV containers, AC3/DTS audio, HEVC video — are transcoded on the fly by
   a bundled **ffmpeg** and played in-app. See [Transcoding](#transcoding).
@@ -53,12 +62,20 @@ system's own webview for rendering.
 
 ## Install
 
-Every push to `main` builds both apps on GitHub Actions.
+Download the latest installer from the
+[**Releases**](https://github.com/YouLikeJazzzzzz/Tuner/releases/latest) page:
 
-1. Open the **Actions** tab, select the latest **Build desktop apps** run.
-2. Scroll to **Artifacts** at the bottom and download:
-   - **Tuner-Windows** — `.exe` (NSIS) and `.msi` installers.
-   - **Tuner-macOS** — a `.dmg` (Apple Silicon / arm64).
+- **Windows** — `.exe` (NSIS) or `.msi` installer.
+- **macOS** — a `.dmg` (Apple Silicon / arm64).
+
+Once installed, Tuner keeps itself up to date: it checks for new releases and
+offers to download and install them in-app, so this is usually a one-time
+download.
+
+> **Unreleased builds.** Every push to `main` also builds both apps on GitHub
+> Actions. To try the newest commit before it's released, open the **Actions**
+> tab, select the latest **Build desktop apps** run, and download the
+> **Tuner-Windows** / **Tuner-macOS** artifacts at the bottom.
 
 ### macOS first launch
 
@@ -101,9 +118,14 @@ anyway**. (The app is unsigned; this is expected for self-distributed builds.)
 
 | Key | Action |
 | --- | --- |
-| `Esc` | Close the player (or the open details panel) |
+| `Esc` | Close the browse drawer if open, otherwise the player (or details panel) |
 | `f` | Toggle fullscreen |
+| `L` | Open / close the in-player browse drawer (channels or episodes) |
 | `PageUp` / `PageDown` | Previous / next live channel |
+
+**Multiple servers.** Add extra Xtream accounts under **Settings → Sources**.
+Tuner merges every source's libraries; a source chip in the top bar shows which
+is active, and search and Home span them all.
 
 The **Account** screen shows your subscription status, expiry date, and
 connection limits as reported by the provider.
@@ -231,8 +253,8 @@ session automatically.
 | --- | --- |
 | Tauri commands: login/session, Xtream API proxy, stream URLs, ffmpeg resolution + diagnostics, open in VLC | `src-tauri/src/lib.rs` |
 | Local relay: byte proxy (CORS + Range), HLS playlist rewriting, ffmpeg HLS transcode (`hlsstart`/`hlsstop`/segment serving) | `src-tauri/src/proxy.rs` |
-| Saved login — config file + OS keychain | `src-tauri/src/store.rs` |
-| UI, navigation, player, transcode fallback, Appearance | `src/main.ts` |
+| Saved sources — config file + per-source passwords in the OS keychain | `src-tauri/src/store.rs` |
+| UI, navigation, player, in-player browse, transcode fallback, Appearance, Settings | `src/main.ts` |
 | 30 built-in themes and the design-token definitions | `src/themes.ts` |
 | Markup and styles | `index.html`, `src/styles.css` |
 | Cross-platform build + ffmpeg bundling | `.github/workflows/build.yml` |
