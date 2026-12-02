@@ -4,9 +4,18 @@ name: Release
 # GitHub Release. Fires when a NEW version tag is pushed — which is what
 # happens when you publish a release with a new tag in the UI. Always use a new
 # version number; re-using an existing tag won't trigger a build.
+#
+# It can also be run by hand (Actions -> Release -> Run workflow) with a tag to
+# (re)build and attach assets to an existing release — a safety net for when a
+# UI-created tag doesn't fire the push trigger.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and upload to (e.g. v1.0.0)"
+        required: true
 
 jobs:
   release:
@@ -28,7 +37,11 @@ jobs:
 
     runs-on: ${{ matrix.platform }}
     steps:
+      # Build the exact tagged commit (whether triggered by a tag push or a
+      # manual run against an existing tag).
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - uses: actions/setup-node@v4
         with:
@@ -60,8 +73,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: ${{ github.ref_name }}
+          tagName: ${{ inputs.tag || github.ref_name }}
+          releaseName: ${{ inputs.tag || github.ref_name }}
           releaseBody: "Download the installer for your platform below. The app auto-updates to future releases."
           releaseDraft: false
           prerelease: false
