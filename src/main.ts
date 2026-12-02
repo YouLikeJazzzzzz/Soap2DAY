@@ -132,18 +132,22 @@ function toItem(kind: Kind, r: Json, source?: string): Item {
 
 // ---------- Adult-content filter ----------
 
-const ADULT_RE = /(^|[^a-z])(xxx|porn|p0rn|adult|adults|18\+|\+18|18 ?plus|nsfw|hardcore|eroti|sex|naked|nude|playboy|brazzers|onlyfans|hentai|camgirl|fetish)([^a-z]|$)/i;
+// Adult/porn content is filtered out unconditionally — there is no toggle. Two
+// matchers, because the right strictness differs by where we look:
+//  - Category names are curated by the provider ("XXX", "Adult 18+", "SEX"), so
+//    a broad match there is safe and catches whole porn sections.
+//  - Individual titles must stay strict: a mainstream film can be named
+//    "Sex Education" or "American Pie", so we only flag unmistakable porn
+//    markers in a title and never generic words like "sex", "nude" or "adult".
+const ADULT_CAT_RE = /(^|[^a-z])(xxx|porn|p0rn|adult|adults|18\+|\+18|18 ?plus|nsfw|hardcore|eroti|sex|naked|nude|playboy|brazzers|onlyfans|hentai|camgirl|fetish|jav)([^a-z]|$)/i;
+const ADULT_TITLE_RE = /(^|[^a-z])(xxx|porn|p0rn|hardcore|brazzers|onlyfans|playboy|hentai|camgirl|bangbros|naughtyamerica|blacked|milf|creampie)([^a-z]|$)/i;
 // Category keys ("source:kind:category_id") known to be adult.
 const adultCats = new Set<string>();
 let adultCatsReady = false;
 
-function hideAdult(): boolean {
-  return settings().hideAdult; // default ON
-}
-
 function markAdultCategories(kind: Kind, cats: any[], source: string) {
   for (const c of cats) {
-    if (ADULT_RE.test(String(c.category_name ?? ""))) adultCats.add(`${source}:${kind}:${c.category_id}`);
+    if (ADULT_CAT_RE.test(String(c.category_name ?? ""))) adultCats.add(`${source}:${kind}:${c.category_id}`);
   }
 }
 
@@ -168,11 +172,12 @@ async function ensureAdultCategories() {
 function isAdult(item: Item): boolean {
   if (item.adult) return true;
   if (item.categoryId && adultCats.has(`${item.source ?? "primary"}:${item.kind}:${item.categoryId}`)) return true;
-  return ADULT_RE.test(item.name);
+  return ADULT_TITLE_RE.test(item.name);
 }
 
+/** Porn is always removed; there is no setting to bring it back. */
 function dropAdult(list: Item[]): Item[] {
-  return hideAdult() ? list.filter((i) => !isAdult(i)) : list;
+  return list.filter((i) => !isAdult(i));
 }
 
 // ---------- Local state (favorites, resume points) ----------
@@ -201,7 +206,6 @@ type RailKey = "continue" | "liveFavs" | "recentLive" | "favs" | "newMovies" | "
 
 interface Settings {
   startView: "home" | "live" | "movie" | "series";
-  hideAdult: boolean;
   autoplayNext: boolean;
   rememberVolume: boolean;
   forceTranscode: boolean;
@@ -212,7 +216,6 @@ interface Settings {
 
 const DEFAULT_SETTINGS: Settings = {
   startView: "home",
-  hideAdult: true,
   autoplayNext: true,
   rememberVolume: true,
   forceTranscode: false,
@@ -227,8 +230,6 @@ function settings(): Settings {
     ...DEFAULT_SETTINGS,
     ...s,
     rails: { ...DEFAULT_SETTINGS.rails, ...(s.rails ?? {}) },
-    // Migrate the old standalone key.
-    hideAdult: s.hideAdult ?? store.get<boolean>("hideAdult", true),
   };
 }
 function setSetting<K extends keyof Settings>(key: K, value: Settings[K]) {
@@ -582,7 +583,7 @@ function updateSourceChip() {
 
 // ---------- Navigation ----------
 
-document.querySelectorAll<HTMLButtonElement>(".nav[data-view]").forEach((b) =>
+document.querySelectorAll<HTMLButtonElement>(".nav[data-view], .top-nav[data-view]").forEach((b) =>
   b.addEventListener("click", () => setView(b.dataset.view as View)),
 );
 
@@ -601,7 +602,7 @@ async function setView(v: View) {
   view = v;
   categoryId = "";
   if (v !== "movie" && v !== "series" && v !== "live") $<HTMLInputElement>("search").value = "";
-  document.querySelectorAll(".nav[data-view]").forEach((b) => b.classList.toggle("active", (b as HTMLElement).dataset.view === v));
+  document.querySelectorAll(".nav[data-view], .top-nav[data-view]").forEach((b) => b.classList.toggle("active", (b as HTMLElement).dataset.view === v));
   stopHeroRotation();
 
   const isHome = v === "home";
@@ -637,7 +638,7 @@ async function loadCategories(kind: Kind) {
     const list = asArray(await xtream(action, undefined, source));
     if (source) markAdultCategories(kind, list, source);
     if (view !== kind) return;
-    const visible = hideAdult() ? list.filter((c) => !ADULT_RE.test(String(c.category_name ?? ""))) : list;
+    const visible = list.filter((c) => !ADULT_CAT_RE.test(String(c.category_name ?? "")));
     cats.innerHTML =
       `<button class="cat active" data-id="">All</button>` +
       visible.map((c) => `<button class="cat" data-id="${esc(c.category_id)}" title="${esc(c.category_name)}">${esc(c.category_name)}</button>`).join("");
@@ -952,7 +953,7 @@ async function renderHome() {
   const favLive = dropAdult(favs.filter((f) => f.kind === "live"));
   const cont = continueWatching().filter((h) => {
     const it: Item = { kind: h.kind, id: h.id, name: h.name, icon: h.icon, ext: h.ext, source: h.source };
-    return !hideAdult() || !isAdult(it);
+    return !isAdult(it);
   });
   const contItems: Item[] = cont.map((h) => ({ kind: h.kind, id: h.id, name: h.name, icon: h.icon, ext: h.ext, source: h.source }));
 
@@ -1074,9 +1075,6 @@ function renderSettings() {
           ${(["home", "live", "movie", "series"] as const).map((v) => `<option value="${v}" ${s.startView === v ? "selected" : ""}>${TITLES[v]}</option>`).join("")}
         </select>
       </label>
-
-      <h3>Content</h3>
-      ${toggleRow("hideAdult", "Hide adult content", "Filters adult categories and titles everywhere.", s.hideAdult)}
 
       <h3>Playback</h3>
       ${toggleRow("autoplayNext", "Autoplay next episode", "Continue to the next episode automatically.", s.autoplayNext)}
