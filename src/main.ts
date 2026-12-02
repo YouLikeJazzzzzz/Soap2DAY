@@ -1608,6 +1608,7 @@ function openPlayer(title: string) {
   $("player").classList.remove("hidden");
   closeBrowse();
   updateBrowseAffordance();
+  showControls();
   if (settings().rememberVolume) {
     const v = store.get<number>("volume", 1);
     video.volume = Math.min(1, Math.max(0, v));
@@ -1623,6 +1624,7 @@ function closePlayer() {
   saveResume();
   stopPlayback();
   closeBrowse();
+  stopControlsIdle();
   browseCtx = null;
   $("player").classList.add("hidden");
 }
@@ -1632,6 +1634,54 @@ function closePlayer() {
 function playerFullscreen() {
   if (document.fullscreenElement) document.exitFullscreen();
   else $("player").requestFullscreen().catch(() => {});
+}
+
+// ---------- Auto-hiding controls ----------
+// The overlay controls fade out after a few idle seconds and come back on any
+// mouse movement — but never while paused, or while a menu or the browse drawer
+// is open (you're interacting with them).
+let idleTimer = 0;
+
+function controlsPinned(): boolean {
+  return (
+    video.paused ||
+    browseOpen ||
+    !$("audio-menu").classList.contains("hidden") ||
+    !$("sub-menu").classList.contains("hidden")
+  );
+}
+
+function showControls() {
+  $("player").classList.remove("idle");
+  clearTimeout(idleTimer);
+  idleTimer = window.setTimeout(() => {
+    if (!$("player").classList.contains("hidden") && !controlsPinned()) {
+      $("player").classList.add("idle");
+    }
+  }, 3000);
+}
+
+function stopControlsIdle() {
+  clearTimeout(idleTimer);
+  idleTimer = 0;
+  $("player").classList.remove("idle");
+}
+
+$("player").addEventListener("mousemove", showControls);
+video.addEventListener("pause", showControls);
+video.addEventListener("play", showControls);
+$("p-full").addEventListener("click", playerFullscreen);
+// Some players/webviews fullscreen the bare <video>, which hides our overlay
+// (and its Audio/Subtitles buttons). Redirect that to the whole player.
+for (const ev of ["fullscreenchange", "webkitfullscreenchange"]) {
+  document.addEventListener(ev, () => {
+    const fsEl = document.fullscreenElement || (document as any).webkitFullscreenElement;
+    if (fsEl === video) {
+      const back = () => $("player").requestFullscreen().catch(() => {});
+      document.exitFullscreen().then(back).catch(back);
+    }
+    showControls();
+  });
 }
 
 function browseAvailable(): boolean {
