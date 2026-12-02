@@ -36,11 +36,6 @@
         <button class="nav" data-view="movie" title="Movies"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/></svg></button>
         <button class="nav" data-view="series" title="Series"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="m7 7 3-4 4 4"/></svg></button>
         <button class="nav" data-view="favs" title="Favorites"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-4.5-9.5-9A5 5 0 0 1 12 6a5 5 0 0 1 9.5 6c-2.5 4.5-9.5 9-9.5 9z"/></svg></button>
-        <div class="rail-spacer"></div>
-        <button class="nav" data-view="appearance" title="Appearance"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="8.5" cy="10" r="1.2" fill="currentColor"/><circle cx="12" cy="8" r="1.2" fill="currentColor"/><circle cx="15.5" cy="10" r="1.2" fill="currentColor"/><path d="M12 21a2.5 2.5 0 0 0 0-5 2 2 0 0 1 0-4"/></svg></button>
-        <button class="nav" data-view="settings" title="Settings"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 13.5a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-2.87 1.2v.1a2 2 0 1 1-4 0v-.05A1.7 1.7 0 0 0 6.9 18a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0-1.2-2.87H.9a2 2 0 1 1 0-4h.05A1.7 1.7 0 0 0 2.5 6.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08A1.7 1.7 0 0 0 8 .9V.9a2 2 0 1 1 4 0v.05A1.7 1.7 0 0 0 15.1 2.5a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08A1.7 1.7 0 0 0 23.1 8h.1a2 2 0 1 1 0 4h-.05a1.7 1.7 0 0 0-1.56 1.03z" transform="scale(0.78) translate(3.3 3.3)"/></svg></button>
-        <button class="nav" data-view="account" title="Account"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg></button>
-        <button id="logout" class="nav" title="Sign out"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 12H4m0 0 4-4m-4 4 4 4"/><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/></svg></button>
       </nav>
 
       <main class="main">
@@ -92,6 +87,14 @@
           <div id="p-epg" class="p-epg"></div>
         </div>
         <div class="p-actions">
+          <div class="p-menu">
+            <button id="btn-audio" class="p-ctl hidden" title="Audio track"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10v4h4l5 4V6l-5 4H3z"/><path d="M16 9a3 3 0 0 1 0 6"/></svg><span>Audio</span></button>
+            <div id="audio-menu" class="p-pop hidden"></div>
+          </div>
+          <div class="p-menu">
+            <button id="btn-subs" class="p-ctl hidden" title="Subtitles (C)"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 11h3M7 14h6M14 11h3"/></svg><span>Subtitles</span></button>
+            <div id="sub-menu" class="p-pop hidden"></div>
+          </div>
           <button id="p-external">Open in VLC</button>
           <button class="close" data-close="player">✕</button>
         </div>

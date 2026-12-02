@@ -63,6 +63,7 @@ pub async fn start(client: reqwest::Client, ffmpeg: Option<String>) -> std::io::
         .route("/{token}/p", get(relay).options(preflight))
         .route("/{token}/hlsstart", get(hls_start).options(preflight))
         .route("/{token}/hlsstop", get(hls_stop).options(preflight))
+        .route("/{token}/probe", get(probe).options(preflight))
         .route("/{token}/hls/{id}/{file}", get(hls_file).options(preflight))
         .with_state(state);
 
@@ -258,6 +259,11 @@ async fn hls_start(
         .get("start")
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|s| s.is_finite() && *s >= 0.0 && *s < 86_400.0);
+    // Optional track selection. `audio` is the Nth audio stream to use; `sub` is
+    // the Nth subtitle stream to extract to a sidecar WebVTT, both 0-based within
+    // their type (ffmpeg's 0:a:N / 0:s:N addressing).
+    let audio = q.get("audio").and_then(|s| s.parse::<usize>().ok()).filter(|n| *n < 64);
+    let sub = q.get("sub").and_then(|s| s.parse::<usize>().ok()).filter(|n| *n < 64);
 
     let id = uuid::Uuid::new_v4().simple().to_string();
     let dir = std::env::temp_dir().join(format!("tuner-hls-{id}"));
@@ -277,13 +283,22 @@ async fn hls_start(
         .stdin(std::process::Stdio::null())
         .stderr(stderr)
         .stdout(std::process::Stdio::null())
-        .args(["-hide_banner", "-loglevel", "error"]);
+        // `info` (without the per-frame stats line) makes ffmpeg log the input's
+        // stream list, which /probe reads to list audio and subtitle tracks
+        // without opening a second connection to the provider.
+        .args(["-hide_banner", "-loglevel", "info", "-nostats"]);
     // Limit probing so playback starts quickly on a slow remote source.
     cmd.args(["-analyzeduration", "3000000", "-probesize", "5000000"]);
     if let Some(s) = start {
         cmd.arg("-ss").arg(format!("{s:.3}"));
     }
     cmd.arg("-i").arg(&input);
+    // Explicit stream maps when a specific audio track is chosen or a subtitle is
+    // muxed; otherwise ffmpeg's default selection (best video + audio) is fine.
+    if audio.is_some() || sub.is_some() {
+        cmd.args(["-map", "0:v:0?"]);
+        cmd.arg("-map").arg(format!("0:a:{}?", audio.unwrap_or(0)));
+    }
     if full {
         cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-g", "48", "-sc_threshold", "0"]);
     } else {
@@ -299,6 +314,14 @@ async fn hls_start(
     ]);
     cmd.arg("-hls_segment_filename").arg(dir.join("s%05d.ts"));
     cmd.arg(dir.join("index.m3u8"));
+    // Second output: extract the chosen subtitle to a growing WebVTT sidecar, in
+    // the same pass (one read of the source). Text subtitles only — the frontend
+    // never asks for bitmap subs, which can't become WebVTT.
+    if let Some(s) = sub {
+        cmd.arg("-map").arg(format!("0:s:{s}"));
+        cmd.args(["-c:s", "webvtt", "-f", "webvtt"]);
+        cmd.arg(dir.join("sub.vtt"));
+    }
 
     let child = match cmd.spawn() {
         Ok(c) => c,
@@ -374,9 +397,116 @@ async fn hls_stop(State(st): State<ProxyState>, Path(token): Path<String>) -> Re
     cors(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Lists the audio and subtitle tracks of the thing currently transcoding, read
+/// from the active ffmpeg's own log (so no second connection to the provider).
+/// Returns `{ "audio": [...], "subs": [...] }`; each entry has `i` (the 0-based
+/// index within its type, for 0:a:i / 0:s:i), `lang`, `codec`, and for subs
+/// `text` (whether it can become WebVTT).
+async fn probe(State(st): State<ProxyState>, Path(token): Path<String>) -> Response {
+    if token != st.token {
+        return fail(StatusCode::FORBIDDEN, "bad token");
+    }
+    let log = std::fs::read_to_string(std::env::temp_dir().join("tuner-ffmpeg.log")).unwrap_or_default();
+    let (audio, subs) = parse_streams(&log);
+    let body = serde_json::json!({ "audio": audio, "subs": subs }).to_string();
+    let mut res = (StatusCode::OK, body).into_response();
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    cors(res)
+}
+
+/// A subtitle codec we can convert to WebVTT (text, not bitmap).
+fn is_text_sub(codec: &str) -> bool {
+    matches!(
+        codec,
+        "subrip" | "srt" | "ass" | "ssa" | "mov_text" | "webvtt" | "vtt" | "text" | "subviewer" | "subviewer1" | "microdvd" | "stl"
+    )
+}
+
+/// Parses ffmpeg's `Stream #0:N(lang): Audio|Subtitle: codec ...` lines into
+/// per-type track lists. Indices are assigned in order of appearance within each
+/// type, matching ffmpeg's `0:a:i` / `0:s:i` addressing.
+fn parse_streams(log: &str) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let mut audio = Vec::new();
+    let mut subs = Vec::new();
+    // Only the input's stream list, not ffmpeg's "Output #0" block (which has its
+    // own re-encoded Stream lines) or the "Stream mapping:" section.
+    let mut in_input = false;
+    for line in log.lines() {
+        let t = line.trim();
+        if t.starts_with("Input #") {
+            in_input = true;
+            continue;
+        }
+        if t.starts_with("Output #") || t.starts_with("Stream mapping:") {
+            in_input = false;
+            continue;
+        }
+        if !in_input {
+            continue;
+        }
+        let Some(rest) = t.strip_prefix("Stream #") else { continue };
+        // Language, if present, is in parens before the "): " that ends the id.
+        let lang = rest
+            .split_once("): ")
+            .and_then(|(id, _)| id.rsplit_once('(').map(|(_, l)| l))
+            .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphabetic()))
+            .unwrap_or("");
+        let codec_after = |marker: &str| -> Option<String> {
+            rest.find(marker).map(|p| {
+                rest[p + marker.len()..]
+                    .trim_start()
+                    .split(|c: char| c == ' ' || c == ',' || c == '(')
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            })
+        };
+        if let Some(codec) = codec_after(": Audio: ") {
+            audio.push(serde_json::json!({ "i": audio.len(), "lang": lang, "codec": codec }));
+        } else if let Some(codec) = codec_after(": Subtitle: ") {
+            subs.push(serde_json::json!({ "i": subs.len(), "lang": lang, "codec": codec, "text": is_text_sub(&codec) }));
+        }
+    }
+    (audio, subs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_audio_and_subtitle_streams() {
+        let log = "\
+Input #0, matroska,webm, from 'http://x':
+  Duration: 00:42:00.00, start: 0.000000, bitrate: 3000 kb/s
+  Stream #0:0: Video: h264 (High), yuv420p, 1920x1080
+  Stream #0:1(eng): Audio: aac (LC), 48000 Hz, stereo
+  Stream #0:2(fre): Audio: ac3, 48000 Hz, 5.1
+  Stream #0:3(eng): Subtitle: subrip (default)
+  Stream #0:4(spa): Subtitle: hdmv_pgs_subtitle
+Stream mapping:
+  Stream #0:0 -> #0:0 (copy)
+  Stream #0:1 -> #0:1 (aac (native) -> aac (native))
+Output #0, hls, to 'index.m3u8':
+  Stream #0:0: Video: h264, yuv420p, 1920x1080
+  Stream #0:1: Audio: aac (LC), 48000 Hz, stereo
+[hls @ 0x55] Opening 's00000.ts.tmp' for writing
+";
+        let (audio, subs) = parse_streams(log);
+        // Only the 2 input audio tracks — the Output block's audio is ignored.
+        assert_eq!(audio.len(), 2);
+        assert_eq!(audio[0]["i"], 0);
+        assert_eq!(audio[0]["lang"], "eng");
+        assert_eq!(audio[0]["codec"], "aac");
+        assert_eq!(audio[1]["lang"], "fre");
+        assert_eq!(audio[1]["codec"], "ac3");
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0]["i"], 0);
+        assert_eq!(subs[0]["codec"], "subrip");
+        assert_eq!(subs[0]["text"], true);
+        // Bitmap subtitle: listed but marked not-text (the UI skips it).
+        assert_eq!(subs[1]["text"], false);
+    }
 
     #[test]
     fn rewrites_segments_and_keys() {
@@ -510,6 +640,94 @@ mod tests {
         // Path traversal is rejected.
         let bad = client.get(format!("{base}/hls/{id}/..%2f..%2fetc")).send().await.unwrap();
         assert_ne!(bad.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Builds an MKV with video, audio and a text subtitle, then checks the
+    /// transcode muxes that subtitle to a WebVTT sidecar. Skips without ffmpeg.
+    #[tokio::test]
+    async fn muxes_subtitle_to_webvtt() {
+        if which("ffmpeg").is_none() {
+            eprintln!("skipping: ffmpeg not found");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tuner-sub-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let srt = dir.join("s.srt");
+        std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:03,000\nHello there\n\n2\n00:00:03,500 --> 00:00:05,500\nGeneral Kenobi\n").unwrap();
+        let mkv = dir.join("s.mkv");
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error",
+                   "-f", "lavfi", "-i", "testsrc=duration=6:size=320x180:rate=25",
+                   "-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
+            .arg("-i").arg(&srt)
+            .args(["-map", "0:v", "-map", "1:a", "-map", "2:s",
+                   "-c:v", "libx264", "-c:a", "aac", "-c:s", "srt", "-t", "6", "-y"])
+            .arg(&mkv)
+            .status().unwrap().success();
+        assert!(ok, "failed to make test mkv with subtitle");
+
+        // Range-capable server: muxing a matroska subtitle makes ffmpeg seek, so
+        // the source must answer Range requests (as real providers and the relay
+        // do). A whole-file-only server would stall the subtitle extraction.
+        async fn serve_mkv(State(p): State<std::path::PathBuf>, headers: HeaderMap) -> Response {
+            let bytes = tokio::fs::read(&p).await.unwrap();
+            let len = bytes.len();
+            if let Some(r) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                if let Some(start) = r.strip_prefix("bytes=").and_then(|s| s.split('-').next()).and_then(|s| s.parse::<usize>().ok()) {
+                    let start = start.min(len);
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, "video/x-matroska")
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(header::CONTENT_RANGE, format!("bytes {start}-{}/{len}", len - 1))
+                        .body(Body::from(bytes[start..].to_vec()))
+                        .unwrap();
+                }
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "video/x-matroska")
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, len)
+                .body(Body::from(bytes))
+                .unwrap()
+        }
+        let app = Router::new().route("/s.mkv", get(serve_mkv)).with_state(mkv.clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        let base = start(client.clone(), Some("ffmpeg".into())).await.unwrap();
+        let enc: String = url::form_urlencoded::byte_serialize(format!("{up}/s.mkv").as_bytes()).collect();
+        let res = client.get(format!("{base}/hlsstart?u={enc}&mode=audio&start=0&sub=0")).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let id = res.text().await.unwrap();
+
+        // The subtitle sidecar should appear and be real WebVTT with our cue text.
+        let mut vtt = String::new();
+        for _ in 0..60 {
+            if let Ok(r) = client.get(format!("{base}/hls/{id}/sub.vtt")).send().await {
+                if r.status() == StatusCode::OK {
+                    let t = r.text().await.unwrap();
+                    if t.contains("Kenobi") {
+                        vtt = t;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        assert!(vtt.starts_with("WEBVTT"), "not webvtt: {vtt:?}");
+        assert!(vtt.contains("Hello there"), "missing cue: {vtt}");
+
+        // /probe lists the audio and subtitle tracks from the ffmpeg log.
+        let p = client.get(format!("{base}/probe")).send().await.unwrap();
+        let j: serde_json::Value = serde_json::from_str(&p.text().await.unwrap()).unwrap();
+        assert!(j["audio"].as_array().unwrap().len() >= 1, "probe audio: {j}");
+        assert_eq!(j["subs"][0]["text"], true, "probe subs: {j}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

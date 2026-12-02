@@ -41,6 +41,9 @@ system's own webview for rendering.
   searchable list without leaving the player — channels for live TV, or season
   tabs and an episode list (with artwork and watch progress) for series. Picking
   a channel or episode keeps the player fullscreen.
+- **Subtitles and audio tracks.** For movies and episodes, the player can switch
+  between embedded audio tracks (languages/codecs) and turn on embedded text
+  subtitles, both pulled straight from the file. See [Subtitles & audio](#subtitles--audio-tracks).
 - **Multiple servers at once.** Add more Xtream accounts in Settings and Tuner
   merges their live, movie and series libraries into one. Each source keeps its
   own favorites and resume positions.
@@ -111,8 +114,9 @@ anyway**. (The app is unsigned; this is expected for self-distributed builds.)
 2. Enter your **Server URL** (`http://host:port`, or just `host:port`), your
    **Username** and **Password** — the Xtream Codes details from your provider.
    Leave **Remember me** checked to be signed back in automatically next time.
-3. Use the sidebar to move between **Live TV**, **Movies**, **Series**,
-   **Favorites**, **Appearance** and **Account**.
+3. The left sidebar switches between **Live TV**, **Movies**, **Series** and
+   **Favorites**. **Appearance**, **Account** and **Settings** sit in the top-right
+   of the top bar, always visible. **Sign out** is at the bottom of Settings.
 
 **Keyboard shortcuts (in the player):**
 
@@ -121,6 +125,7 @@ anyway**. (The app is unsigned; this is expected for self-distributed builds.)
 | `Esc` | Close the browse drawer if open, otherwise the player (or details panel) |
 | `f` | Toggle fullscreen |
 | `L` | Open / close the in-player browse drawer (channels or episodes) |
+| `C` | Subtitles menu (movies and episodes) |
 | `PageUp` / `PageDown` | Previous / next live channel |
 
 **Multiple servers.** Add extra Xtream accounts under **Settings → Sources**.
@@ -247,12 +252,29 @@ session automatically.
 
 ---
 
+## Subtitles & audio tracks
+
+For movies and episodes, the player's top bar has **Audio** and **Subtitles**
+menus (the `C` key opens subtitles). They list the tracks embedded in the file
+itself:
+
+- **Audio** appears when a file has more than one audio track; pick a language or
+  codec and playback switches to it.
+- **Subtitles** lists the file's text subtitle tracks (bitmap subtitles like
+  PGS/VOBSUB can't be shown). Choose one to overlay it, or **Off** to hide it.
+
+Both work through the converter: when you pick an alternate audio track or turn
+on subtitles, Tuner runs the stream through its bundled `ffmpeg`, which maps the
+chosen audio and extracts the subtitle to WebVTT in the same pass — a single
+connection to your provider, no second stream. If a title has no embedded text
+subtitles, the menu says so. Tuner does not download external subtitle files.
+
 ## Project layout
 
 | Area | File |
 | --- | --- |
 | Tauri commands: login/session, Xtream API proxy, stream URLs, ffmpeg resolution + diagnostics, open in VLC | `src-tauri/src/lib.rs` |
-| Local relay: byte proxy (CORS + Range), HLS playlist rewriting, ffmpeg HLS transcode (`hlsstart`/`hlsstop`/segment serving) | `src-tauri/src/proxy.rs` |
+| Local relay: byte proxy (CORS + Range), HLS playlist rewriting, ffmpeg HLS transcode with audio-track selection + WebVTT subtitle muxing, track probing (`hlsstart`/`hlsstop`/`probe`/segment serving) | `src-tauri/src/proxy.rs` |
 | Saved sources — config file + per-source passwords in the OS keychain | `src-tauri/src/store.rs` |
 | UI, navigation, player, in-player browse, transcode fallback, Appearance, Settings | `src/main.ts` |
 | 30 built-in themes and the design-token definitions | `src/themes.ts` |

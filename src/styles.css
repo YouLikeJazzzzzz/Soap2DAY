@@ -218,8 +218,20 @@ body.has-bg .topbar { border-color: transparent; }
 .player-top { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 12px 16px; background: #000; }
 .p-title { font-weight: 600; font-size: 16px; }
 .p-epg { color: var(--muted); font-size: 13px; margin-top: 2px; }
-.p-actions { display: flex; gap: 8px; }
+.p-actions { display: flex; gap: 8px; align-items: center; }
 .p-actions button:not(.close) { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; }
+.p-menu { position: relative; }
+.p-ctl { display: inline-flex; align-items: center; gap: 7px; color: var(--text); }
+.p-ctl.on { color: var(--accent); border-color: var(--accent) !important; }
+.p-pop { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; min-width: 190px; max-height: 320px; overflow-y: auto;
+  background: color-mix(in srgb, var(--panel) 96%, #000); border: 1px solid var(--line); border-radius: 10px; padding: 6px; box-shadow: 0 16px 40px rgba(0,0,0,.5); }
+.p-opt { display: block; width: 100%; text-align: left; background: none !important; border: 0 !important; color: var(--text); padding: 8px 10px !important; border-radius: 7px; font-size: 13px; }
+.p-opt:hover { background: var(--panel-2) !important; }
+.p-opt.on { color: var(--accent); font-weight: 600; }
+.p-opt.on::after { content: "✓"; float: right; }
+.p-opt-empty { padding: 10px; color: var(--muted); font-size: 13px; }
+/* Readable subtitle cues over any video */
+video::cue { background: rgba(0,0,0,.6); color: #fff; font-size: 1.05em; line-height: 1.3; }
 #video { flex: 1; width: 100%; min-height: 0; background: #000; }
 .tbar { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: #000; color: var(--text); }
 .tbar button { background: none; border: 0; font-size: 18px; line-height: 1; padding: 4px; }

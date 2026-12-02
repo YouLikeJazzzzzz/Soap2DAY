@@ -548,7 +548,7 @@ $("login-form").addEventListener("submit", async (ev) => {
   }
 });
 
-$("logout").addEventListener("click", async () => {
+async function signOut() {
   await invoke("logout");
   session = null;
   sources = [];
@@ -556,7 +556,7 @@ $("logout").addEventListener("click", async () => {
   adultCats.clear();
   adultCatsReady = false;
   showLogin();
-});
+}
 
 async function enterApp(res: LoginResult) {
   session = res;
@@ -1139,7 +1139,7 @@ function renderSettings() {
     store.set(favKey(), []);
     smsg("Favorites cleared.");
   });
-  $("set-signout").addEventListener("click", () => $("logout").click());
+  $("set-signout").addEventListener("click", () => void signOut());
 
   // Sources: add / remove.
   const asMsg = (t: string, bad = false) => {
@@ -1580,6 +1580,12 @@ function stopPlayback() {
   resumeKey = "";
   currentUpstream = "";
   vod = null;
+  clearSubs();
+  audioTracks = [];
+  subTracks = [];
+  tracksFor = "";
+  closeTrackMenus();
+  updateTrackButtons();
   $("tbar").classList.add("hidden");
   hideLoading();
 }
@@ -1782,6 +1788,19 @@ $("p-external").addEventListener("click", async () => {
   }
 });
 
+$("btn-audio").addEventListener("click", (e) => {
+  e.stopPropagation();
+  void openAudioMenu();
+});
+$("btn-subs").addEventListener("click", (e) => {
+  e.stopPropagation();
+  void openSubMenu();
+});
+// Click elsewhere closes the track menus.
+document.addEventListener("click", (e) => {
+  if (!(e.target as HTMLElement)?.closest(".p-menu")) closeTrackMenus();
+});
+
 function liveFormats(): string[] {
   return asArray(session?.info.user_info?.allowed_output_formats).map(String);
 }
@@ -1864,8 +1883,16 @@ interface Vod {
   startAt: number;
   stage: "direct" | "audio" | "full";
   offset: number;
+  audioIdx: number | null; // chosen audio track (0:a:N), null = ffmpeg default
+  subIdx: number | null; // chosen subtitle track (0:s:N), null = off
 }
 let vod: Vod | null = null;
+
+// Track menus (audio / subtitles), discovered by probing the transcode.
+interface Track { i: number; lang: string; codec: string; text?: boolean }
+let audioTracks: Track[] = [];
+let subTracks: Track[] = [];
+let tracksFor = ""; // the upstream the current track lists were probed for
 let vodWatchdog = 0;
 let escalating = false;
 let lastHlsError = "";
@@ -1913,7 +1940,8 @@ function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
   resumeKey = posKey(item.kind, item.id, item.source);
   invoke<string>("stream_url", { kind: item.kind, id: item.id, ext: item.ext, source: item.source }).then((url) => {
     currentUpstream = url;
-    vod = { item, upstream: url, durationSecs, startAt, stage: "direct", offset: 0 };
+    vod = { item, upstream: url, durationSecs, startAt, stage: "direct", offset: 0, audioIdx: null, subIdx: null };
+    updateTrackButtons(); // show the Subtitles button for movies/episodes
     // Skip straight to transcoding when the webview can't play this container,
     // instead of waiting for a direct attempt that will only stall.
     if (transcodeReady && (settings().forceTranscode || mustTranscode(item.ext))) {
@@ -1972,19 +2000,28 @@ async function startTranscode(mode: "audio" | "full", atSeconds: number): Promis
   // Ask the backend to start the ffmpeg HLS session. It only returns once the
   // playlist and first segment exist, so the player won't 404 and give up.
   let playlist: string;
+  let sessionId: string;
   try {
-    const q = `u=${encodeURIComponent(upstream)}&mode=${mode}&start=${vod.offset}`;
+    let q = `u=${encodeURIComponent(upstream)}&mode=${mode}&start=${vod.offset}`;
+    if (vod.audioIdx != null) q += `&audio=${vod.audioIdx}`;
+    if (vod.subIdx != null) q += `&sub=${vod.subIdx}`;
     const res = await fetch(`${proxyBase}/hlsstart?${q}`);
     if (!res.ok) {
       lastHlsError = (await res.text().catch(() => "")).slice(0, 400);
       throw new Error(`hlsstart ${res.status}`);
     }
-    const id = (await res.text()).trim();
-    playlist = `${proxyBase}/hls/${id}/index.m3u8`;
+    sessionId = (await res.text()).trim();
+    playlist = `${proxyBase}/hls/${sessionId}/index.m3u8`;
   } catch {
     return vodPlaybackFailed();
   }
   if (!vod || vod.stage !== mode) return; // superseded while awaiting
+
+  // Subtitles: poll the growing WebVTT sidecar; otherwise clear any track.
+  if (vod.subIdx != null) startSubPolling(sessionId);
+  else clearSubs();
+  // Learn the audio/subtitle tracks of this source from ffmpeg's own log.
+  void probeTracks(upstream);
 
   if (Hls.isSupported()) {
     hls = new Hls({ manifestLoadingMaxRetry: 8, levelLoadingMaxRetry: 8, fragLoadingMaxRetry: 8 });
@@ -2011,6 +2048,224 @@ function currentVodTime(): number {
   if (!vod) return 0;
   const base = vod.stage === "direct" ? 0 : vod.offset;
   return base + (isFinite(video.currentTime) ? video.currentTime : 0);
+}
+
+// ---------- Audio tracks & subtitles ----------
+
+/** Reads the current transcode's track list from ffmpeg's log (no extra
+ *  provider connection). Only valid while transcoding. */
+async function probeTracks(forUpstream: string) {
+  try {
+    const r = await fetch(`${proxyBase}/probe`, { cache: "no-store" });
+    const j = await r.json();
+    audioTracks = Array.isArray(j.audio) ? j.audio : [];
+    subTracks = (Array.isArray(j.subs) ? j.subs : []).filter((s: Track) => s.text);
+    tracksFor = forUpstream;
+  } catch {
+    audioTracks = [];
+    subTracks = [];
+  }
+  updateTrackButtons();
+}
+
+function trackLabel(t: Track, fallback: string): string {
+  const lang = t.lang ? LANG_NAMES[t.lang.toLowerCase()] ?? t.lang.toUpperCase() : "";
+  const name = lang || fallback;
+  return t.codec ? `${name} · ${t.codec.toUpperCase()}` : name;
+}
+
+// A few common ISO-639 codes to friendly names; anything else shows the code.
+const LANG_NAMES: Record<string, string> = {
+  eng: "English", en: "English", spa: "Spanish", es: "Spanish", fre: "French", fra: "French", fr: "French",
+  ger: "German", deu: "German", de: "German", ita: "Italian", it: "Italian", por: "Portuguese", pt: "Portuguese",
+  rus: "Russian", ru: "Russian", jpn: "Japanese", ja: "Japanese", kor: "Korean", ko: "Korean", chi: "Chinese",
+  zho: "Chinese", zh: "Chinese", ara: "Arabic", ar: "Arabic", hin: "Hindi", hi: "Hindi", dut: "Dutch", nld: "Dutch",
+  pol: "Polish", pl: "Polish", tur: "Turkish", tr: "Turkish", swe: "Swedish", nor: "Norwegian", dan: "Danish", fin: "Finnish",
+};
+
+/** Shows the Audio button when there's a real choice, and the Subtitles button
+ *  whenever a movie/episode is playing (subs can be switched on on demand). */
+function updateTrackButtons() {
+  const isVod = !!vod;
+  $("btn-subs").classList.toggle("hidden", !isVod);
+  $("btn-audio").classList.toggle("hidden", !(isVod && audioTracks.length > 1));
+  $("btn-subs").classList.toggle("on", !!vod && vod.subIdx != null);
+}
+
+function closeTrackMenus() {
+  $("audio-menu").classList.add("hidden");
+  $("sub-menu").classList.add("hidden");
+}
+
+function renderAudioMenu() {
+  const menu = $("audio-menu");
+  menu.innerHTML = audioTracks
+    .map((t) => {
+      const on = vod?.audioIdx === t.i || (vod?.audioIdx == null && t.i === 0);
+      return `<button class="p-opt${on ? " on" : ""}" data-audio="${t.i}">${esc(trackLabel(t, `Track ${t.i + 1}`))}</button>`;
+    })
+    .join("");
+  menu.querySelectorAll<HTMLButtonElement>("[data-audio]").forEach((b) =>
+    b.addEventListener("click", () => selectAudio(Number(b.dataset.audio))),
+  );
+}
+
+function renderSubMenu() {
+  const menu = $("sub-menu");
+  if (!subTracks.length) {
+    menu.innerHTML = `<div class="p-opt-empty">No subtitles in this title.</div>`;
+    return;
+  }
+  const off = vod?.subIdx == null;
+  menu.innerHTML =
+    `<button class="p-opt${off ? " on" : ""}" data-sub="off">Off</button>` +
+    subTracks
+      .map((t) => {
+        const on = vod?.subIdx === t.i;
+        return `<button class="p-opt${on ? " on" : ""}" data-sub="${t.i}">${esc(trackLabel(t, `Track ${t.i + 1}`))}</button>`;
+      })
+      .join("");
+  menu.querySelectorAll<HTMLButtonElement>("[data-sub]").forEach((b) =>
+    b.addEventListener("click", () => selectSub(b.dataset.sub === "off" ? null : Number(b.dataset.sub))),
+  );
+}
+
+function selectAudio(i: number) {
+  if (!vod) return;
+  closeTrackMenus();
+  if (vod.audioIdx === i) return;
+  vod.audioIdx = i;
+  // Switching audio means re-running ffmpeg with a different -map, at the
+  // current position (this also moves direct play into the converter).
+  startTranscode(vod.stage === "direct" ? "audio" : vod.stage, currentVodTime() || vod.offset);
+}
+
+function selectSub(i: number | null) {
+  if (!vod) return;
+  closeTrackMenus();
+  if (vod.subIdx === i) return;
+  if (i == null) {
+    // Turn subtitles off: just hide the track; no need to re-run ffmpeg.
+    vod.subIdx = null;
+    clearSubs();
+    updateTrackButtons();
+    return;
+  }
+  vod.subIdx = i;
+  // Re-run ffmpeg so it muxes this subtitle to the WebVTT sidecar (and switch
+  // out of direct play, which can't produce one).
+  startTranscode(vod.stage === "direct" ? "audio" : vod.stage, currentVodTime() || vod.offset);
+}
+
+/** Opens the Subtitles menu. In direct play we first switch to the converter so
+ *  the tracks can be read and rendered. */
+async function openSubMenu() {
+  $("audio-menu").classList.add("hidden");
+  const menu = $("sub-menu");
+  if (!menu.classList.contains("hidden")) return closeTrackMenus();
+  menu.classList.remove("hidden");
+  if (vod && (vod.stage === "direct" || tracksFor !== vod.upstream)) {
+    menu.innerHTML = `<div class="p-opt-empty">Loading subtitles…</div>`;
+    if (vod.stage === "direct") await startTranscode("audio", currentVodTime() || 0);
+    else await probeTracks(vod.upstream);
+  }
+  renderSubMenu();
+}
+
+function openAudioMenu() {
+  $("sub-menu").classList.add("hidden");
+  const menu = $("audio-menu");
+  if (!menu.classList.contains("hidden")) return closeTrackMenus();
+  menu.classList.remove("hidden");
+  renderAudioMenu();
+}
+
+// --- Subtitle rendering: poll the growing WebVTT sidecar and feed cues in ---
+
+// A <video> can't have addTextTrack tracks removed, so we keep one and reuse it.
+let subTrack: TextTrack | null = null;
+let subAdded = 0;
+let subTimer = 0;
+let subSession = "";
+
+function emptyTrack() {
+  if (!subTrack) return;
+  try {
+    while (subTrack.cues && subTrack.cues.length) subTrack.removeCue(subTrack.cues[0]);
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearSubs() {
+  clearInterval(subTimer);
+  subTimer = 0;
+  subSession = "";
+  subAdded = 0;
+  emptyTrack();
+  if (subTrack) {
+    try {
+      subTrack.mode = "disabled";
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function startSubPolling(sessionId: string) {
+  clearInterval(subTimer);
+  subTimer = 0;
+  subAdded = 0;
+  subSession = sessionId;
+  if (!subTrack) subTrack = video.addTextTrack("subtitles", "Subtitles");
+  emptyTrack();
+  subTrack.mode = "showing";
+  const poll = async () => {
+    if (!vod || vod.subIdx == null || subSession !== sessionId || !subTrack) return;
+    try {
+      const r = await fetch(`${proxyBase}/hls/${sessionId}/sub.vtt`, { cache: "no-store" });
+      if (!r.ok) return;
+      const cues = parseVtt(await r.text());
+      for (let i = subAdded; i < cues.length; i++) {
+        try {
+          subTrack.addCue(new VTTCue(cues[i].start, cues[i].end, cues[i].text));
+        } catch {
+          /* bad cue: skip */
+        }
+      }
+      subAdded = cues.length;
+    } catch {
+      /* not ready yet */
+    }
+  };
+  void poll();
+  subTimer = window.setInterval(poll, 2500);
+}
+
+interface Cue { start: number; end: number; text: string }
+
+function parseVtt(text: string): Cue[] {
+  const out: Cue[] = [];
+  for (const block of text.replace(/\r/g, "").split("\n\n")) {
+    const lines = block.split("\n").filter((l) => l.trim() !== "");
+    const ti = lines.findIndex((l) => l.includes("-->"));
+    if (ti < 0) continue;
+    const [a, b] = lines[ti].split("-->").map((s) => s.trim().split(/\s+/)[0]);
+    const body = lines.slice(ti + 1).join("\n");
+    if (!body) continue;
+    const start = vttTime(a);
+    const end = vttTime(b);
+    if (isFinite(start) && isFinite(end) && end > start) out.push({ start, end, text: body });
+  }
+  return out;
+}
+
+/** "HH:MM:SS.mmm" or "MM:SS.mmm" to seconds. */
+function vttTime(s: string): number {
+  const parts = s.split(":");
+  let secs = 0;
+  for (const p of parts) secs = secs * 60 + parseFloat(p);
+  return secs;
 }
 
 function saveResume() {
@@ -2129,6 +2384,10 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "l" || ev.key === "L") {
     ev.preventDefault();
     toggleBrowse();
+  }
+  if ((ev.key === "c" || ev.key === "C") && vod) {
+    ev.preventDefault();
+    void openSubMenu();
   }
   // Channel zapping for live TV
   if (liveIndex >= 0 && (ev.key === "PageUp" || ev.key === "PageDown")) {
