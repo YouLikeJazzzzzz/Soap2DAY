@@ -390,6 +390,67 @@ function bgDim(): number {
 function bgBlur(): number {
   return store.get<number>("bgBlur", 4);
 }
+
+// Built-in backgrounds so you don't have to supply your own. These are
+// resolution-independent gradient meshes (tiny, no licensing, crisp at any
+// size). The first one is equipped on a fresh install; "Remove" sets the
+// selection to "none".
+const BG_PRESETS: { id: string; name: string; css: string }[] = [
+  {
+    id: "aurora",
+    name: "Aurora",
+    css: "radial-gradient(1200px 820px at 18% 12%, rgba(56,189,248,.5), transparent 60%), radial-gradient(1100px 760px at 82% 20%, rgba(168,85,247,.45), transparent 58%), radial-gradient(1000px 900px at 60% 100%, rgba(34,197,94,.28), transparent 62%), linear-gradient(160deg, #0a1020 0%, #0a0a16 60%, #05060c 100%)",
+  },
+  {
+    id: "ember",
+    name: "Ember",
+    css: "radial-gradient(1100px 760px at 15% 10%, rgba(255,122,47,.5), transparent 58%), radial-gradient(1200px 820px at 85% 30%, rgba(239,68,68,.42), transparent 60%), radial-gradient(900px 700px at 70% 100%, rgba(250,204,21,.22), transparent 60%), linear-gradient(160deg, #1a0d08 0%, #120a0c 60%, #06040a 100%)",
+  },
+  {
+    id: "nebula",
+    name: "Nebula",
+    css: "radial-gradient(1100px 820px at 20% 15%, rgba(99,102,241,.5), transparent 60%), radial-gradient(1200px 780px at 80% 25%, rgba(217,70,239,.42), transparent 58%), radial-gradient(1000px 860px at 55% 100%, rgba(236,72,153,.26), transparent 62%), linear-gradient(160deg, #0c0a1e 0%, #0a0818 60%, #050410 100%)",
+  },
+  {
+    id: "ocean",
+    name: "Deep Ocean",
+    css: "radial-gradient(1200px 820px at 18% 14%, rgba(14,165,233,.46), transparent 60%), radial-gradient(1100px 760px at 82% 28%, rgba(13,148,136,.4), transparent 58%), radial-gradient(1000px 900px at 60% 100%, rgba(59,130,246,.24), transparent 62%), linear-gradient(160deg, #06121f 0%, #05101a 60%, #03070e 100%)",
+  },
+  {
+    id: "plum",
+    name: "Plum",
+    css: "radial-gradient(1100px 780px at 16% 12%, rgba(168,85,247,.5), transparent 58%), radial-gradient(1200px 820px at 84% 26%, rgba(236,72,153,.4), transparent 60%), radial-gradient(900px 760px at 65% 100%, rgba(124,58,237,.26), transparent 62%), linear-gradient(160deg, #150a1c 0%, #110818 60%, #07040c 100%)",
+  },
+  {
+    id: "forest",
+    name: "Forest",
+    css: "radial-gradient(1150px 800px at 18% 14%, rgba(34,197,94,.44), transparent 60%), radial-gradient(1100px 760px at 82% 26%, rgba(16,185,129,.4), transparent 58%), radial-gradient(1000px 880px at 58% 100%, rgba(132,204,22,.22), transparent 62%), linear-gradient(160deg, #06160f 0%, #06120d 60%, #030a07 100%)",
+  },
+  {
+    id: "sunset",
+    name: "Sunset",
+    css: "radial-gradient(1150px 800px at 16% 12%, rgba(251,146,60,.5), transparent 58%), radial-gradient(1200px 820px at 84% 24%, rgba(236,72,153,.42), transparent 60%), radial-gradient(1000px 860px at 60% 100%, rgba(129,140,248,.26), transparent 62%), linear-gradient(160deg, #1a0e14 0%, #140a12 60%, #07040a 100%)",
+  },
+  {
+    id: "slate",
+    name: "Slate",
+    css: "radial-gradient(1200px 840px at 20% 14%, rgba(100,116,139,.4), transparent 60%), radial-gradient(1100px 780px at 80% 28%, rgba(71,85,105,.42), transparent 58%), radial-gradient(1000px 900px at 60% 100%, rgba(148,163,184,.18), transparent 62%), linear-gradient(160deg, #0d1117 0%, #0b0e14 60%, #05070b 100%)",
+  },
+  {
+    id: "gold",
+    name: "Amber",
+    css: "radial-gradient(1150px 800px at 16% 12%, rgba(245,158,11,.44), transparent 58%), radial-gradient(1200px 820px at 84% 26%, rgba(180,83,9,.42), transparent 60%), radial-gradient(900px 760px at 65% 100%, rgba(250,204,21,.22), transparent 62%), linear-gradient(160deg, #17110a 0%, #120d08 60%, #070505 100%)",
+  },
+  {
+    id: "mono",
+    name: "Graphite",
+    css: "radial-gradient(1200px 860px at 22% 14%, rgba(63,63,70,.55), transparent 62%), radial-gradient(1100px 780px at 80% 30%, rgba(39,39,42,.6), transparent 58%), linear-gradient(160deg, #15151a 0%, #101014 60%, #050507 100%)",
+  },
+];
+const DEFAULT_BG_PRESET = "aurora";
+function bgPreset(): string {
+  return store.get<string>("bgPreset", DEFAULT_BG_PRESET);
+}
 function setBgVars() {
   document.documentElement.style.setProperty("--bg-dim", `${bgDim()}%`);
   document.documentElement.style.setProperty("--bg-blur", `${bgBlur()}px`);
@@ -399,12 +460,19 @@ async function applyBackground() {
   setBgVars();
   const blob = await idbGet("bg").catch(() => null);
   if (bgObjectUrl) URL.revokeObjectURL(bgObjectUrl);
+  bgObjectUrl = "";
+  // An uploaded image always wins; otherwise fall back to the chosen preset.
   if (blob) {
     bgObjectUrl = URL.createObjectURL(blob);
     $("bg-layer").style.backgroundImage = `url("${bgObjectUrl}")`;
     document.body.classList.add("has-bg");
+    return;
+  }
+  const preset = BG_PRESETS.find((p) => p.id === bgPreset());
+  if (preset) {
+    $("bg-layer").style.backgroundImage = preset.css;
+    document.body.classList.add("has-bg");
   } else {
-    bgObjectUrl = "";
     $("bg-layer").style.backgroundImage = "";
     document.body.classList.remove("has-bg");
   }
@@ -1253,11 +1321,24 @@ function renderAppearance() {
       <div class="app-row hidden" id="imp-paste-row"><button class="app-btn primary" id="imp-paste-add">Add theme</button></div>
       <p class="app-hint" id="app-msg"></p>
 
-      <h3>Background image</h3>
-      <p class="app-hint">Set any photo as the app background. Panels turn to frosted glass over it.</p>
+      <h3>Background</h3>
+      <p class="app-hint">Pick a built-in background, or set your own photo. Panels turn to frosted glass over it.</p>
+      <div class="theme-grid" id="bg-presets">
+        <button class="swatch bg-swatch ${!bgObjectUrl && bgPreset() === "none" ? "active" : ""}" data-preset="none">
+          <span class="preview" style="background: var(--panel-2)"></span>
+          <span class="label">None${!bgObjectUrl && bgPreset() === "none" ? '<span class="check">✓</span>' : ""}</span>
+        </button>
+        ${BG_PRESETS.map((p) => {
+          const on = !bgObjectUrl && bgPreset() === p.id;
+          return `<button class="swatch bg-swatch ${on ? "active" : ""}" data-preset="${p.id}">
+            <span class="preview" style="background: ${p.css}; background-size: cover;"></span>
+            <span class="label">${p.name}${on ? '<span class="check">✓</span>' : ""}</span>
+          </button>`;
+        }).join("")}
+      </div>
       <div class="app-row">
         <button class="app-btn primary" id="bg-file">Choose image…</button>
-        <button class="app-btn" id="bg-remove">Remove</button>
+        <button class="app-btn" id="bg-remove">Remove photo</button>
         <input type="file" id="bg-input" accept="image/*" hidden />
       </div>
       <div class="bg-thumb ${document.body.classList.contains("has-bg") ? "show" : ""}" id="bg-thumb"></div>
@@ -1347,6 +1428,17 @@ function renderAppearance() {
       msg("Here's the theme JSON — copy it to share.");
     }
   });
+
+  // Built-in background presets. Picking one clears any uploaded photo so the
+  // preset is what shows.
+  $("list").querySelectorAll<HTMLElement>("[data-preset]").forEach((el) =>
+    el.addEventListener("click", async () => {
+      await idbPut("bg", null);
+      store.set("bgPreset", el.dataset.preset!);
+      await applyBackground();
+      renderAppearance();
+    }),
+  );
 
   // Background image.
   $("bg-file").addEventListener("click", () => $("bg-input").click());
@@ -2100,6 +2192,27 @@ function currentVodTime(): number {
   return base + (isFinite(video.currentTime) ? video.currentTime : 0);
 }
 
+/** Space-bar play/pause for movies and shows. */
+function togglePlay() {
+  if (video.paused) video.play().catch(() => {});
+  else video.pause();
+}
+
+/** Arrow-key ±10s skip. Native seek when playing directly; otherwise restart
+ *  the transcode at the new point (ffmpeg -ss), same as the seek bar. */
+function seekRelative(delta: number) {
+  if (!vod) return;
+  const dur = vod.durationSecs || (isFinite(video.duration) ? video.duration : 0);
+  let target = currentVodTime() + delta;
+  if (target < 0) target = 0;
+  if (dur && target > dur - 1) target = Math.max(0, dur - 1);
+  if (vod.stage === "direct") {
+    video.currentTime = target;
+  } else {
+    startTranscode(vod.stage, target);
+  }
+}
+
 // ---------- Audio tracks & subtitles ----------
 
 /** Reads the current transcode's track list from ffmpeg's log (no extra
@@ -2438,6 +2551,22 @@ document.addEventListener("keydown", (ev) => {
   if ((ev.key === "c" || ev.key === "C") && vod) {
     ev.preventDefault();
     void openSubMenu();
+  }
+  // Movie/show transport: space pauses, arrows skip ±10s.
+  if (vod) {
+    if (ev.key === " " || ev.key === "Spacebar") {
+      ev.preventDefault();
+      togglePlay();
+      showControls();
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      seekRelative(10);
+      showControls();
+    } else if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      seekRelative(-10);
+      showControls();
+    }
   }
   // Channel zapping for live TV
   if (liveIndex >= 0 && (ev.key === "PageUp" || ev.key === "PageDown")) {
