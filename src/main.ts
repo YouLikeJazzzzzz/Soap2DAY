@@ -2591,6 +2591,227 @@ video.addEventListener("loadstart", () => {
   if (resumeKey) liveIndex = -1;
 });
 
+// ---------- Gamepad navigation (Xbox, PS5 DualSense, Xbox Ally X) ----------
+// Drives the UI with a controller. Both webviews (WebView2 on Windows and the
+// Ally X handheld, WKWebView on macOS) expose the standard Gamepad API, and the
+// Ally X's built-in pads enumerate as ordinary XInput controllers — so one
+// polling loop covers all three. In menus it moves a focus cursor between
+// clickable elements by geometry; in the player it reuses the existing keyboard
+// shortcuts so transport behaves identically to the keyboard.
+(() => {
+  const DPAD = { up: 12, down: 13, left: 14, right: 15 };
+  const BTN = { A: 0, B: 1, X: 2, Y: 3, LB: 4, RB: 5, LT: 6, RT: 7, BACK: 8, START: 9 };
+  const DEAD = 0.5; // left-stick threshold for a directional step
+  const FIRST_DELAY = 360; // ms a direction is held before it auto-repeats
+  const REPEAT = 150;
+
+  const FOCUSABLE = [
+    "a[href]",
+    "button:not([disabled])",
+    'input:not([type="hidden"]):not([disabled])',
+    "select",
+    "textarea",
+    '[role="button"]',
+    '[tabindex]:not([tabindex="-1"])',
+    "[data-view]",
+    "[data-card]",
+    "[data-id]",
+    "[data-preset]",
+    "[data-theme]",
+    "[data-close]",
+    "[data-scroll]",
+  ].join(",");
+
+  let current: HTMLElement | null = null;
+  let running = false;
+  let pads = 0;
+  const pressed: boolean[] = []; // rising-edge state per button
+  const nextStep: Record<string, number> = {}; // per-direction repeat clock
+
+  const isVisible = (el: Element): boolean => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    if (r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) return false;
+    const s = getComputedStyle(el);
+    return s.visibility !== "hidden" && s.display !== "none" && s.pointerEvents !== "none";
+  };
+
+  const shown = (id: string): HTMLElement | null => {
+    const e = document.getElementById(id);
+    return e && !e.classList.contains("hidden") ? e : null;
+  };
+  const playerOpen = () => !!shown("player");
+  const drawerOpen = () => !!shown("p-browse");
+
+  // The surface the cursor is allowed to roam — innermost open overlay wins, so
+  // it never lands on an element hidden behind the player or a dialog.
+  const surface = (): HTMLElement =>
+    shown("p-browse") || shown("details") || shown("login") || shown("app") || document.body;
+
+  const candidates = (root: HTMLElement): HTMLElement[] =>
+    Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(isVisible);
+
+  function setFocus(el: HTMLElement | null) {
+    if (current && current !== el) current.classList.remove("gp-focus");
+    current = el;
+    if (!el) return;
+    el.classList.add("gp-focus");
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      /* non-focusable div cursor */
+    }
+    el.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
+  // Make sure there's a cursor on the active surface; returns the candidate list
+  // and whether a cursor already existed (so the first press only reveals it).
+  function ensureCursor(root: HTMLElement): { list: HTMLElement[]; had: boolean } {
+    const list = candidates(root);
+    const had = !!current && list.includes(current);
+    if (!had) {
+      const active = root.querySelector<HTMLElement>(".nav.active, .top-nav.active");
+      setFocus(active && list.includes(active) ? active : list[0] ?? null);
+    }
+    return { list, had };
+  }
+
+  function move(dir: "up" | "down" | "left" | "right") {
+    const { list, had } = ensureCursor(surface());
+    if (!current || !had) return; // first nudge just shows the cursor
+    const a = current.getBoundingClientRect();
+    const ax = a.left + a.width / 2;
+    const ay = a.top + a.height / 2;
+    let best: HTMLElement | null = null;
+    let bestScore = Infinity;
+    for (const el of list) {
+      if (el === current) continue;
+      const b = el.getBoundingClientRect();
+      const dx = b.left + b.width / 2 - ax;
+      const dy = b.top + b.height / 2 - ay;
+      let primary: number;
+      let cross: number;
+      if (dir === "left") {
+        if (dx > -4) continue;
+        primary = -dx;
+        cross = Math.abs(dy);
+      } else if (dir === "right") {
+        if (dx < 4) continue;
+        primary = dx;
+        cross = Math.abs(dy);
+      } else if (dir === "up") {
+        if (dy > -4) continue;
+        primary = -dy;
+        cross = Math.abs(dx);
+      } else {
+        if (dy < 4) continue;
+        primary = dy;
+        cross = Math.abs(dx);
+      }
+      const score = primary + cross * 2.2; // bias toward the same row/column
+      if (score < bestScore) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    if (best) setFocus(best);
+  }
+
+  function activate() {
+    const { had } = ensureCursor(surface());
+    if (!current || !had) return; // first press only reveals the cursor
+    if (current instanceof HTMLInputElement || current instanceof HTMLTextAreaElement) {
+      current.focus(); // brings up the on-screen keyboard on a handheld
+      return;
+    }
+    current.click();
+  }
+
+  const key = (k: string) => document.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
+
+  function onDirection(dir: "up" | "down" | "left" | "right") {
+    if (playerOpen() && !drawerOpen()) {
+      if (dir === "left") key("ArrowLeft"); // seek -10s
+      else if (dir === "right") key("ArrowRight"); // seek +10s
+      else shown("player")?.dispatchEvent(new MouseEvent("mousemove", { bubbles: true })); // reveal controls
+      return;
+    }
+    move(dir);
+  }
+
+  function onButton(i: number) {
+    // In the player (drawer closed) reuse the keyboard transport.
+    if (playerOpen() && !drawerOpen()) {
+      if (i === BTN.A || i === BTN.START) key(" "); // play / pause
+      else if (i === BTN.B) key("Escape"); // close
+      else if (i === BTN.X) key("f"); // fullscreen
+      else if (i === BTN.Y || i === BTN.LB) key("l"); // browse drawer
+      else if (i === BTN.LT) key("ArrowLeft");
+      else if (i === BTN.RT) key("ArrowRight");
+      return;
+    }
+    if (i === BTN.A) activate();
+    else if (i === BTN.B) {
+      const a = document.activeElement;
+      if (a instanceof HTMLInputElement || a instanceof HTMLTextAreaElement) a.blur();
+      else key("Escape"); // close a dialog / drawer, or go up a level
+    }
+  }
+
+  function pump(ts: number) {
+    const list = navigator.getGamepads ? navigator.getGamepads() : [];
+    for (const pad of list) {
+      if (!pad) continue;
+      const held: Record<"up" | "down" | "left" | "right", boolean> = {
+        up: !!pad.buttons[DPAD.up]?.pressed || (pad.axes[1] ?? 0) < -DEAD,
+        down: !!pad.buttons[DPAD.down]?.pressed || (pad.axes[1] ?? 0) > DEAD,
+        left: !!pad.buttons[DPAD.left]?.pressed || (pad.axes[0] ?? 0) < -DEAD,
+        right: !!pad.buttons[DPAD.right]?.pressed || (pad.axes[0] ?? 0) > DEAD,
+      };
+      (["up", "down", "left", "right"] as const).forEach((d) => {
+        const slot = pad.index + ":" + d;
+        if (!held[d]) {
+          nextStep[slot] = 0;
+          return;
+        }
+        if ((nextStep[slot] ?? 0) <= ts) {
+          onDirection(d);
+          nextStep[slot] = ts + (nextStep[slot] ? REPEAT : FIRST_DELAY);
+        }
+      });
+      pad.buttons.forEach((b, i) => {
+        if (i === DPAD.up || i === DPAD.down || i === DPAD.left || i === DPAD.right) return;
+        const slot = pad.index * 32 + i;
+        if (b.pressed && !pressed[slot]) onButton(i);
+        pressed[slot] = b.pressed;
+      });
+    }
+    if (running) requestAnimationFrame(pump);
+  }
+
+  function start() {
+    if (running || !("getGamepads" in navigator)) return;
+    running = true;
+    requestAnimationFrame(pump);
+  }
+
+  window.addEventListener("gamepadconnected", () => {
+    pads++;
+    toast("Controller connected — use the stick or D-pad to navigate");
+    start();
+  });
+  window.addEventListener("gamepaddisconnected", () => {
+    pads = Math.max(0, pads - 1);
+    if (!pads) {
+      running = false;
+      setFocus(null);
+    }
+  });
+  // A pad already attached at launch (the Ally X's built-in controller) often
+  // needs one input before the browser reports it; this catches the eager case.
+  if (navigator.getGamepads && Array.from(navigator.getGamepads()).some(Boolean)) start();
+})();
+
 // Apply the saved look before anything shows, then boot.
 applySavedTheme();
 applyBackground();

@@ -163,6 +163,9 @@ body.has-bg .topbar { border-color: transparent; }
 /* Toast */
 .toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); z-index: 40; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 11px 18px; font-size: 14px; box-shadow: 0 10px 30px rgba(0,0,0,.4); }
 
+/* Gamepad focus cursor (Xbox / PS5 / Ally X navigation) */
+.gp-focus { outline: 3px solid var(--accent) !important; outline-offset: 3px; box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 28%, transparent) !important; border-radius: 10px; scroll-margin: 90px; }
+
 /* Density + reduced motion */
 :root[data-density="compact"] .grid { gap: 12px 12px; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); }
 :root[data-density="compact"] .row { padding: 5px 10px; }
