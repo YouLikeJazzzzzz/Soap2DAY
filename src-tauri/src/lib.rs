@@ -413,6 +413,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        // Native playback engine (mpv) for formats WKWebView can't open itself
+        // (MKV, HEVC, AC3). Driven from the frontend via the tauri-plugin-libmpv
+        // JS API; requires a transparent window and the libmpv wrapper in lib/.
+        .plugin(tauri_plugin_libmpv::init())
         .setup(|app| {
             let http = reqwest::Client::builder()
                 // Many IPTV servers reject unknown clients; present as a common player.

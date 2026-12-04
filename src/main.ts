@@ -5,6 +5,21 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import Hls from "hls.js";
 import mpegts from "mpegts.js";
 import { BUILTIN_THEMES, TOKEN_VARS, type Theme } from "./themes";
+import {
+  mpvActive,
+  mpvCurrentTime,
+  mpvDuration,
+  mpvOn,
+  mpvPaused,
+  mpvPlay,
+  mpvSeekAbs,
+  mpvSeekRel,
+  mpvSetMuted,
+  mpvSetSpeed,
+  mpvSetVolume,
+  mpvStop,
+  mpvTogglePause,
+} from "./mpv";
 
 // ---------- Types ----------
 
@@ -213,6 +228,7 @@ interface Settings {
   density: "comfortable" | "compact";
   reduceMotion: boolean;
   launchSound: boolean;
+  useMpv: boolean;
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -224,6 +240,7 @@ const DEFAULT_SETTINGS: Settings = {
   density: "comfortable",
   reduceMotion: false,
   launchSound: true,
+  useMpv: false,
 };
 
 function settings(): Settings {
@@ -1193,6 +1210,7 @@ function renderSettings() {
       ${toggleRow("autoplayNext", "Autoplay next episode", "Continue to the next episode automatically.", s.autoplayNext)}
       ${toggleRow("rememberVolume", "Remember volume", "Keep the same volume between sessions.", s.rememberVolume)}
       ${toggleRow("forceTranscode", "Always convert video", "Skip direct play and always use the converter. Slower to start, but most consistent.", s.forceTranscode)}
+      ${toggleRow("useMpv", "Native player (experimental)", "Play movies and episodes with the built-in mpv engine — decodes MKV/HEVC directly, no conversion, much faster to start. macOS/Windows only.", s.useMpv)}
 
       <h3>Home rails</h3>
       <p class="app-hint">Choose which rows appear on the Home screen.</p>
@@ -1707,6 +1725,8 @@ function stopMediaOnly() {
 }
 
 function stopPlayback() {
+  if (mpvActive()) void mpvStop();
+  document.body.classList.remove("mpv-playing");
   stopMediaOnly();
   clearInterval(epgTimer);
   clearTimeout(vodWatchdog);
@@ -2135,6 +2155,11 @@ function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
     currentUpstream = url;
     vod = { item, upstream: url, durationSecs, startAt, stage: "direct", offset: 0, audioIdx: null, subIdx: null };
     updateTrackButtons(); // show the Subtitles button for movies/episodes
+    // Native engine (mpv) path: no transcode, plays the file as-is.
+    if (settings().useMpv) {
+      void startMpv(url, startAt);
+      return;
+    }
     // Skip straight to transcoding when the webview can't play this container,
     // instead of waiting for a direct attempt that will only stall.
     if (transcodeReady && (settings().forceTranscode || mustTranscode(item.ext))) {
@@ -2149,6 +2174,60 @@ function playVod(item: Item, title: string, startAt: number, durationSecs = 0) {
     armWatchdog(IS_WEBKIT ? 3500 : 6000);
   });
 }
+
+/** Native-engine playback via libmpv. mpv demuxes/decodes the file itself and
+ *  renders behind the transparent webview; we show the custom control strip and
+ *  drive it from mpv's reported state. Falls back to the ffmpeg/direct pipeline
+ *  if mpv can't start (wrapper not bundled, or platform unsupported). */
+async function startMpv(url: string, startAt: number): Promise<void> {
+  if (!vod) return;
+  hideError();
+  showLoading();
+  document.body.classList.add("mpv-playing");
+  setNativeControls(false); // show the custom tbar (seek / play / volume)
+  const vol = settings().rememberVolume ? store.get<number>("volume", 1) : video.volume;
+  const ok = await mpvPlay(proxied(url), startAt, Math.min(1, Math.max(0, vol)), playbackSpeed());
+  if (!vod) return; // superseded while awaiting
+  if (!ok) {
+    // mpv unavailable: drop the overlay and use the normal pipeline instead.
+    document.body.classList.remove("mpv-playing");
+    if (transcodeReady && (settings().forceTranscode || mustTranscode(vod.item.ext))) {
+      void startTranscode("audio", startAt);
+    } else {
+      setNativeControls(true);
+      video.src = proxied(url);
+      if (startAt > 0) video.addEventListener("loadedmetadata", () => (video.currentTime = startAt), { once: true });
+      video.play().catch(() => {});
+      armWatchdog(IS_WEBKIT ? 3500 : 6000);
+    }
+    return;
+  }
+  hideLoading();
+  $("speed-label").textContent = speedText(playbackSpeed());
+}
+
+// Mirror mpv's playback state into the control strip, and handle end-of-file
+// (resume reset + autoplay-next), matching the <video> "ended" behaviour.
+let mpvLastSave = 0;
+mpvOn(
+  () => {
+    if (!mpvActive()) return;
+    updateTbar();
+    if (mpvCurrentTime() > 0.6) hideLoading();
+    if (Date.now() - mpvLastSave > 5000) {
+      mpvLastSave = Date.now();
+      saveResume();
+    }
+  },
+  () => {
+    if (!mpvActive() || !vod) return;
+    if (resumeKey) store.set(resumeKey, 0);
+    if (vod.item && vod.durationSecs) recordHistory(vod.item, vod.durationSecs, vod.durationSecs);
+    if (settings().autoplayNext && playQueueIdx >= 0 && playQueueIdx + 1 < playQueue.length) {
+      playFromQueue(playQueue, playQueueIdx + 1);
+    }
+  },
+);
 
 /** Steps to the next playback method: direct -> audio transcode -> full -> give up. */
 function vodPlaybackFailed(): void {
@@ -2239,12 +2318,17 @@ async function startTranscode(mode: "audio" | "full", atSeconds: number): Promis
 /** Absolute position in the movie, accounting for the transcode offset. */
 function currentVodTime(): number {
   if (!vod) return 0;
+  if (mpvActive()) return mpvCurrentTime();
   const base = vod.stage === "direct" ? 0 : vod.offset;
   return base + (isFinite(video.currentTime) ? video.currentTime : 0);
 }
 
 /** Space-bar play/pause for movies and shows. */
 function togglePlay() {
+  if (mpvActive()) {
+    void mpvTogglePause();
+    return;
+  }
   if (video.paused) video.play().catch(() => {});
   else video.pause();
 }
@@ -2253,6 +2337,10 @@ function togglePlay() {
  *  the transcode at the new point (ffmpeg -ss), same as the seek bar. */
 function seekRelative(delta: number) {
   if (!vod) return;
+  if (mpvActive()) {
+    void mpvSeekRel(delta);
+    return;
+  }
   const dur = vod.durationSecs || (isFinite(video.duration) ? video.duration : 0);
   let target = currentVodTime() + delta;
   if (target < 0) target = 0;
@@ -2408,7 +2496,8 @@ function speedText(r: number): string {
   return `${r}×`;
 }
 function applySpeed() {
-  if (vod) video.playbackRate = playbackSpeed();
+  if (mpvActive()) void mpvSetSpeed(playbackSpeed());
+  else if (vod) video.playbackRate = playbackSpeed();
   $("speed-label").textContent = speedText(playbackSpeed());
 }
 function renderSpeedMenu() {
@@ -2580,7 +2669,8 @@ let seeking = false;
 function updateTbar() {
   if (!vod || $("tbar").classList.contains("hidden")) return;
   const cur = currentVodTime();
-  const dur = vod.durationSecs;
+  // mpv knows its own duration; fall back to the catalogue value otherwise.
+  const dur = mpvActive() ? mpvDuration() || vod.durationSecs : vod.durationSecs;
   $("t-cur").textContent = fmtDur(cur);
   $("t-dur").textContent = dur ? fmtDur(dur) : "live";
   const seek = $<HTMLInputElement>("t-seek");
@@ -2588,10 +2678,15 @@ function updateTbar() {
     seek.max = String(Math.floor(dur));
     seek.value = String(Math.floor(cur));
   }
-  $("t-play").textContent = video.paused ? "▶" : "⏸";
+  const paused = mpvActive() ? mpvPaused() : video.paused;
+  $("t-play").textContent = paused ? "▶" : "⏸";
 }
 
 $("t-play").addEventListener("click", () => {
+  if (mpvActive()) {
+    void mpvTogglePause();
+    return;
+  }
   if (video.paused) video.play().catch(() => {});
   else video.pause();
 });
@@ -2607,18 +2702,37 @@ $<HTMLInputElement>("t-seek").addEventListener("change", () => {
   seeking = false;
   if (!vod) return;
   const target = Number($<HTMLInputElement>("t-seek").value);
+  if (mpvActive()) {
+    void mpvSeekAbs(target); // mpv seeks in place, no restart needed
+    return;
+  }
   // Restart the transcode at the chosen point (ffmpeg -ss).
   startTranscode(vod.stage === "direct" ? "audio" : vod.stage, target);
 });
 
+let mpvMuted = false;
 $("t-mute").addEventListener("click", () => {
+  if (mpvActive()) {
+    mpvMuted = !mpvMuted;
+    void mpvSetMuted(mpvMuted);
+    $("t-mute").textContent = mpvMuted ? "🔇" : "🔊";
+    return;
+  }
   video.muted = !video.muted;
   $("t-mute").textContent = video.muted ? "🔇" : "🔊";
   $<HTMLInputElement>("t-vol").value = String(video.muted ? 0 : video.volume);
 });
 $<HTMLInputElement>("t-vol").addEventListener("input", () => {
+  const v = Number($<HTMLInputElement>("t-vol").value);
+  if (mpvActive()) {
+    mpvMuted = false;
+    void mpvSetVolume(v);
+    if (settings().rememberVolume) store.set("volume", v);
+    $("t-mute").textContent = v === 0 ? "🔇" : "🔊";
+    return;
+  }
   video.muted = false;
-  video.volume = Number($<HTMLInputElement>("t-vol").value);
+  video.volume = v;
   $("t-mute").textContent = video.volume === 0 ? "🔇" : "🔊";
 });
 $("t-full").addEventListener("click", () => {

@@ -266,6 +266,21 @@ video::-webkit-media-controls-fullscreen-button { display: none !important; }
 /* A soft gradient behind the top bar so title/buttons stay legible over video. */
 .player-top { background: linear-gradient(180deg, rgba(0,0,0,.6), rgba(0,0,0,0)); }
 #video { flex: 1; width: 100%; min-height: 0; background: #000; }
+
+/* Native engine (libmpv): mpv paints the video into the window *behind* the
+   webview, so every webview layer from the window surface up to the player must
+   be transparent for it to show through. The control chrome (title bar, seek
+   strip) stays opaque and floats on top. */
+body.mpv-playing,
+body.mpv-playing.has-bg { background: transparent !important; }
+body.mpv-playing #bg-layer,
+body.mpv-playing #bg-dim,
+body.mpv-playing #app { display: none !important; }
+body.mpv-playing .player.overlay,
+body.mpv-playing .player { background: transparent; }
+/* Keep #video in the layout as the flex spacer (so the control strip stays at
+   the bottom) but transparent and empty — mpv draws the picture behind it. */
+body.mpv-playing #video { background: transparent; pointer-events: none; }
 .tbar { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: #000; color: var(--text); }
 .tbar button { background: none; border: 0; font-size: 18px; line-height: 1; padding: 4px; }
 .tbar .t-time { font-variant-numeric: tabular-nums; font-size: 13px; color: var(--muted); min-width: 48px; }
