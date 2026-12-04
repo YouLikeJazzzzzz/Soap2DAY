@@ -168,16 +168,14 @@ body.has-bg .topbar { border-color: transparent; }
   background-image: radial-gradient(800px 560px at 50% 42%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 62%);
   opacity: 1; transition: opacity .42s ease; }
 .splash.hiding { opacity: 0; pointer-events: none; }
-.splash-inner { display: flex; flex-direction: column; align-items: center; gap: 18px; }
-.splash-mark { filter: drop-shadow(0 10px 36px color-mix(in srgb, var(--accent) 50%, transparent)); animation: sp-pop .66s cubic-bezier(.2,.9,.25,1.1) both; }
-.splash-word { font-size: 40px; font-weight: 800; letter-spacing: -1px; background: linear-gradient(180deg, var(--text), color-mix(in srgb, var(--text) 55%, transparent)); -webkit-background-clip: text; background-clip: text; color: transparent; animation: sp-rise .5s ease .14s both; }
+.splash-inner { display: flex; flex-direction: column; align-items: center; gap: 26px; }
+.splash-logo { width: 160px; height: 160px; border-radius: 34px; object-fit: cover; filter: drop-shadow(0 14px 44px color-mix(in srgb, var(--accent) 50%, transparent)); animation: sp-pop .66s cubic-bezier(.2,.9,.25,1.1) both; }
 .splash-bar { width: 148px; height: 4px; border-radius: 3px; overflow: hidden; background: color-mix(in srgb, var(--text) 14%, transparent); animation: sp-rise .5s ease .22s both; }
 .splash-bar i { display: block; height: 100%; width: 40%; border-radius: 3px; background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 40%, transparent)); animation: sp-sweep 1s ease-in-out infinite; }
 @keyframes sp-pop { from { transform: scale(.7); opacity: 0; } to { transform: scale(1); opacity: 1; } }
 @keyframes sp-rise { from { transform: translateY(10px); opacity: 0; } to { transform: none; opacity: 1; } }
 @keyframes sp-sweep { 0% { transform: translateX(-120%); } 100% { transform: translateX(370%); } }
-:root[data-motion="reduce"] .splash-mark,
-:root[data-motion="reduce"] .splash-word,
+:root[data-motion="reduce"] .splash-logo,
 :root[data-motion="reduce"] .splash-bar { animation: none; }
 :root[data-motion="reduce"] .splash-bar i { animation: none; width: 100%; }
 

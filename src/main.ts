@@ -594,55 +594,15 @@ function finishSplash() {
   }, wait);
 }
 
-/** A short synthesized "power-on" chime — no audio file to bundle. Desktop
- *  webviews may keep audio suspended until a user gesture; if so this is a
- *  no-op rather than a delayed surprise. */
+/** Plays the bundled launch sound. Desktop webviews may keep audio suspended
+ *  until a user gesture; if so this is a silent no-op rather than a delayed
+ *  surprise later. */
 function playLaunchSound() {
   if (!settings().launchSound) return;
   try {
-    const AC = window.AudioContext || (window as any).webkitAudioContext;
-    if (!AC) return;
-    const ctx = new AC();
-    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
-    const now = ctx.currentTime;
-    const master = ctx.createGain();
-    master.gain.setValueAtTime(0.28, now);
-    const filter = ctx.createBiquadFilter();
-    filter.type = "lowpass";
-    filter.frequency.setValueAtTime(650, now);
-    filter.frequency.exponentialRampToValueAtTime(7200, now + 0.5);
-    filter.connect(master);
-    master.connect(ctx.destination);
-    const notes: [number, number][] = [
-      [440.0, 0], // A4
-      [587.33, 0.085], // D5
-      [880.0, 0.19], // A5
-    ];
-    for (const [f, t] of notes) {
-      const o = ctx.createOscillator();
-      o.type = "triangle";
-      o.frequency.value = f;
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.0001, now + t);
-      g.gain.exponentialRampToValueAtTime(0.9, now + t + 0.03);
-      g.gain.exponentialRampToValueAtTime(0.0001, now + t + 0.55);
-      o.connect(g);
-      g.connect(filter);
-      o.start(now + t);
-      o.stop(now + t + 0.6);
-    }
-    const sub = ctx.createOscillator();
-    sub.type = "sine";
-    sub.frequency.value = 146.83; // D3 body
-    const sg = ctx.createGain();
-    sg.gain.setValueAtTime(0.0001, now);
-    sg.gain.exponentialRampToValueAtTime(0.5, now + 0.06);
-    sg.gain.exponentialRampToValueAtTime(0.0001, now + 0.95);
-    sub.connect(sg);
-    sg.connect(filter);
-    sub.start(now);
-    sub.stop(now + 1.0);
-    window.setTimeout(() => void ctx.close().catch(() => {}), 1600);
+    const a = new Audio("/startup.mp3");
+    a.volume = 0.85;
+    void a.play().catch(() => {});
   } catch {
     /* audio unavailable — ignore */
   }

@@ -287,8 +287,12 @@ async fn hls_start(
         // stream list, which /probe reads to list audio and subtitle tracks
         // without opening a second connection to the provider.
         .args(["-hide_banner", "-loglevel", "info", "-nostats"]);
-    // Limit probing so playback starts quickly on a slow remote source.
-    cmd.args(["-analyzeduration", "3000000", "-probesize", "5000000"]);
+    // Limit probing so playback starts quickly on a slow remote source. Kept
+    // modest (2s / 3MB) — enough to detect H264/AAC/AC3 reliably, but far less
+    // than ffmpeg's default upper bound, so it commits and starts emitting
+    // sooner. This is the main lever on how fast the first segment appears when
+    // the video is copied (the common macOS case: MKV the webview can't open).
+    cmd.args(["-analyzeduration", "2000000", "-probesize", "3000000"]);
     if let Some(s) = start {
         cmd.arg("-ss").arg(format!("{s:.3}"));
     }
@@ -300,14 +304,22 @@ async fn hls_start(
         cmd.arg("-map").arg(format!("0:a:{}?", audio.unwrap_or(0)));
     }
     if full {
-        cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-g", "48", "-sc_threshold", "0"]);
+        // Force a keyframe every second so the first HLS segment can finalize at
+        // ~1s instead of waiting a whole GOP — a faster first frame on screen.
+        cmd.args([
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-g", "48", "-sc_threshold", "0",
+            "-force_key_frames", "expr:gte(t,n_forced*1)",
+        ]);
     } else {
         cmd.args(["-c:v", "copy"]);
     }
     cmd.args(["-c:a", "aac", "-ac", "2", "-b:a", "192k"]);
     cmd.args([
         "-f", "hls",
-        "-hls_time", "2",
+        // 1s target segments: the player gets something to show sooner (for a
+        // copied video, segments still break on the source's keyframes).
+        "-hls_time", "1",
         "-hls_list_size", "0",
         "-hls_flags", "independent_segments+temp_file",
         "-hls_segment_type", "mpegts",
@@ -334,14 +346,16 @@ async fn hls_start(
     *st.hls.lock().unwrap() = Some(HlsSession { id: id.clone(), dir, child });
 
     // Wait until the playlist exists and lists a segment, so the player never
-    // sees a 404 and gives up. A remote movie can take a while to start.
-    for _ in 0..80 {
+    // sees a 404 and gives up. A remote movie can take a while to start. Poll
+    // tightly (100ms) so we hand off the instant the first segment is ready
+    // instead of sitting on a coarse tick; the overall timeout stays ~32s.
+    for _ in 0..320 {
         if let Ok(txt) = std::fs::read_to_string(&playlist) {
             if txt.contains(".ts") {
                 return cors((StatusCode::OK, id).into_response());
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
     // Timed out: ffmpeg never produced a segment. Report its error and clean up.
