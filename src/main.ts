@@ -212,6 +212,7 @@ interface Settings {
   rails: Record<RailKey, boolean>;
   density: "comfortable" | "compact";
   reduceMotion: boolean;
+  launchSound: boolean;
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -222,6 +223,7 @@ const DEFAULT_SETTINGS: Settings = {
   rails: { continue: true, liveFavs: true, recentLive: true, favs: true, newMovies: true, newSeries: true },
   density: "comfortable",
   reduceMotion: false,
+  launchSound: true,
 };
 
 function settings(): Settings {
@@ -569,14 +571,95 @@ const cache = new Map<string, Item[]>();
 
 // ---------- Login ----------
 
+// ---------- Launch splash + sound ----------
+// The splash is in the HTML so it paints on the very first frame — the window is
+// never blank while the backend restores the session (reading the OS keychain
+// and doing a network check), which is what made macOS feel slow to open next to
+// Windows. It stays up until that work finishes, or a brief minimum, whichever is
+// longer, then fades to reveal whatever's ready underneath.
+let splashStart = 0;
+function startSplash() {
+  splashStart = performance.now();
+  $("splash").addEventListener("click", () => finishSplash(), { once: true });
+  playLaunchSound();
+}
+function finishSplash() {
+  const el = $("splash");
+  if (el.classList.contains("hiding")) return;
+  const minMs = settings().reduceMotion ? 450 : 1050;
+  const wait = Math.max(0, minMs - (performance.now() - splashStart));
+  window.setTimeout(() => {
+    el.classList.add("hiding");
+    window.setTimeout(() => el.classList.add("hidden"), 450);
+  }, wait);
+}
+
+/** A short synthesized "power-on" chime — no audio file to bundle. Desktop
+ *  webviews may keep audio suspended until a user gesture; if so this is a
+ *  no-op rather than a delayed surprise. */
+function playLaunchSound() {
+  if (!settings().launchSound) return;
+  try {
+    const AC = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AC) return;
+    const ctx = new AC();
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    const now = ctx.currentTime;
+    const master = ctx.createGain();
+    master.gain.setValueAtTime(0.28, now);
+    const filter = ctx.createBiquadFilter();
+    filter.type = "lowpass";
+    filter.frequency.setValueAtTime(650, now);
+    filter.frequency.exponentialRampToValueAtTime(7200, now + 0.5);
+    filter.connect(master);
+    master.connect(ctx.destination);
+    const notes: [number, number][] = [
+      [440.0, 0], // A4
+      [587.33, 0.085], // D5
+      [880.0, 0.19], // A5
+    ];
+    for (const [f, t] of notes) {
+      const o = ctx.createOscillator();
+      o.type = "triangle";
+      o.frequency.value = f;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now + t);
+      g.gain.exponentialRampToValueAtTime(0.9, now + t + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + t + 0.55);
+      o.connect(g);
+      g.connect(filter);
+      o.start(now + t);
+      o.stop(now + t + 0.6);
+    }
+    const sub = ctx.createOscillator();
+    sub.type = "sine";
+    sub.frequency.value = 146.83; // D3 body
+    const sg = ctx.createGain();
+    sg.gain.setValueAtTime(0.0001, now);
+    sg.gain.exponentialRampToValueAtTime(0.5, now + 0.06);
+    sg.gain.exponentialRampToValueAtTime(0.0001, now + 0.95);
+    sub.connect(sg);
+    sg.connect(filter);
+    sub.start(now);
+    sub.stop(now + 1.0);
+    window.setTimeout(() => void ctx.close().catch(() => {}), 1600);
+  } catch {
+    /* audio unavailable — ignore */
+  }
+}
+
 async function startup() {
   applyDensity();
+  startSplash();
   appVersion = (await getVersion().catch(() => "")) || "0.0.0";
   proxyBase = await invoke<string>("proxy_base");
   transcodeReady = await invoke<boolean>("transcode_ready").catch(() => false);
   try {
     const restored = await invoke<LoginResult | null>("restore_session");
-    if (restored) return enterApp(restored);
+    if (restored) {
+      await enterApp(restored);
+      return finishSplash();
+    }
   } catch (e) {
     $("login-error").textContent = String(e);
   }
@@ -586,6 +669,7 @@ async function startup() {
     $<HTMLInputElement>("f-user").value = saved[1];
   }
   showLogin();
+  finishSplash();
 }
 
 function showLogin() {
@@ -1143,6 +1227,7 @@ function renderSettings() {
           ${(["home", "live", "movie", "series"] as const).map((v) => `<option value="${v}" ${s.startView === v ? "selected" : ""}>${TITLES[v]}</option>`).join("")}
         </select>
       </label>
+      ${toggleRow("launchSound", "Launch sound", "Play a short chime when Tuner opens.", s.launchSound)}
 
       <h3>Playback</h3>
       ${toggleRow("autoplayNext", "Autoplay next episode", "Continue to the next episode automatically.", s.autoplayNext)}
@@ -1739,7 +1824,8 @@ function controlsPinned(): boolean {
     video.paused ||
     browseOpen ||
     !$("audio-menu").classList.contains("hidden") ||
-    !$("sub-menu").classList.contains("hidden")
+    !$("sub-menu").classList.contains("hidden") ||
+    !$("speed-menu").classList.contains("hidden")
   );
 }
 
@@ -1938,6 +2024,10 @@ $("btn-subs").addEventListener("click", (e) => {
   e.stopPropagation();
   void openSubMenu();
 });
+$("btn-speed").addEventListener("click", (e) => {
+  e.stopPropagation();
+  openSpeedMenu();
+});
 // Click elsewhere closes the track menus.
 document.addEventListener("click", (e) => {
   if (!(e.target as HTMLElement)?.closest(".p-menu")) closeTrackMenus();
@@ -1953,6 +2043,7 @@ async function playLive(item: Item) {
   browseCtx = { kind: "live" };
   openPlayer(item.name);
   stopPlayback();
+  video.playbackRate = 1; // speed control is for movies/episodes only
 
   const formats = liveFormats();
   const canHls = formats.length === 0 || formats.includes("m3u8");
@@ -2253,11 +2344,15 @@ function updateTrackButtons() {
   $("btn-subs").classList.toggle("hidden", !isVod);
   $("btn-audio").classList.toggle("hidden", !(isVod && audioTracks.length > 1));
   $("btn-subs").classList.toggle("on", !!vod && vod.subIdx != null);
+  $("btn-speed").classList.toggle("hidden", !isVod);
+  $("btn-speed").classList.toggle("on", isVod && playbackSpeed() !== 1);
+  $("speed-label").textContent = speedText(playbackSpeed());
 }
 
 function closeTrackMenus() {
   $("audio-menu").classList.add("hidden");
   $("sub-menu").classList.add("hidden");
+  $("speed-menu").classList.add("hidden");
 }
 
 function renderAudioMenu() {
@@ -2342,6 +2437,56 @@ function openAudioMenu() {
   menu.classList.remove("hidden");
   renderAudioMenu();
 }
+
+// ---------- Playback speed (movies & episodes) ----------
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+function playbackSpeed(): number {
+  const r = store.get<number>("speed", 1);
+  return SPEEDS.includes(r) ? r : 1;
+}
+function speedText(r: number): string {
+  return `${r}×`;
+}
+function applySpeed() {
+  if (vod) video.playbackRate = playbackSpeed();
+  $("speed-label").textContent = speedText(playbackSpeed());
+}
+function renderSpeedMenu() {
+  const cur = playbackSpeed();
+  $("speed-menu").innerHTML = SPEEDS.map(
+    (r) => `<button class="p-opt${r === cur ? " on" : ""}" data-speed="${r}">${speedText(r)}${r === 1 ? " · Normal" : ""}</button>`,
+  ).join("");
+  $("speed-menu")
+    .querySelectorAll<HTMLButtonElement>("[data-speed]")
+    .forEach((b) => b.addEventListener("click", () => selectSpeed(Number(b.dataset.speed))));
+}
+function selectSpeed(r: number) {
+  store.set("speed", r);
+  applySpeed();
+  closeTrackMenus();
+}
+function openSpeedMenu() {
+  $("audio-menu").classList.add("hidden");
+  $("sub-menu").classList.add("hidden");
+  const menu = $("speed-menu");
+  if (!menu.classList.contains("hidden")) return closeTrackMenus();
+  renderSpeedMenu();
+  menu.classList.remove("hidden");
+}
+function stepSpeed(dir: 1 | -1) {
+  const i = SPEEDS.indexOf(playbackSpeed());
+  const next = SPEEDS[Math.min(SPEEDS.length - 1, Math.max(0, i + dir))];
+  selectSpeed(next);
+  toast(`Speed ${speedText(next)}`);
+}
+// Apply the saved speed to each movie/episode once it loads; keep the label in
+// sync if anything else changes the rate.
+video.addEventListener("loadedmetadata", () => {
+  if (vod) video.playbackRate = playbackSpeed();
+});
+video.addEventListener("ratechange", () => {
+  if (vod) $("speed-label").textContent = speedText(video.playbackRate);
+});
 
 // --- Subtitle rendering: poll the growing WebVTT sidecar and feed cues in ---
 
@@ -2565,6 +2710,14 @@ document.addEventListener("keydown", (ev) => {
     } else if (ev.key === "ArrowLeft") {
       ev.preventDefault();
       seekRelative(-10);
+      showControls();
+    } else if (ev.key === "]") {
+      ev.preventDefault();
+      stepSpeed(1);
+      showControls();
+    } else if (ev.key === "[") {
+      ev.preventDefault();
+      stepSpeed(-1);
       showControls();
     }
   }
