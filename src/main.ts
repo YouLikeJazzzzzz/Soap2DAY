@@ -1210,7 +1210,9 @@ function renderSettings() {
       ${toggleRow("autoplayNext", "Autoplay next episode", "Continue to the next episode automatically.", s.autoplayNext)}
       ${toggleRow("rememberVolume", "Remember volume", "Keep the same volume between sessions.", s.rememberVolume)}
       ${toggleRow("forceTranscode", "Always convert video", "Skip direct play and always use the converter. Slower to start, but most consistent.", s.forceTranscode)}
-      ${toggleRow("useMpv", "Native player (experimental)", "Play movies and episodes with the built-in mpv engine — decodes MKV/HEVC directly, no conversion, much faster to start. macOS/Windows only.", s.useMpv)}
+      <!-- Native player (libmpv) toggle hidden: it needed a manual mpv install, and the
+           fMP4/HEVC remux path now gives native hardware decode on macOS with nothing to install.
+           Code left dormant (useMpv defaults off) in case we bundle mpv later. -->
 
       <h3>Home rails</h3>
       <p class="app-hint">Choose which rows appear on the Home screen.</p>
@@ -2295,7 +2297,12 @@ async function startTranscode(mode: "audio" | "full", atSeconds: number): Promis
   // Learn the audio/subtitle tracks of this source from ffmpeg's own log.
   void probeTracks(upstream);
 
-  if (Hls.isSupported()) {
+  // On WebKit (Safari / WKWebView) play the HLS natively: it hands fMP4 to
+  // AVFoundation, which hardware-decodes HEVC and H.264 via VideoToolbox. hls.js
+  // (used on Windows/Chromium) goes through MSE, which won't decode HEVC — so
+  // routing WebKit to the native element is what makes the copied HEVC actually
+  // play instead of escalating to a full re-encode.
+  if (!IS_WEBKIT && Hls.isSupported()) {
     hls = new Hls({ manifestLoadingMaxRetry: 8, levelLoadingMaxRetry: 8, fragLoadingMaxRetry: 8 });
     hls.on(Hls.Events.ERROR, (_e, data) => {
       if (data.fatal) {
@@ -2307,7 +2314,8 @@ async function startTranscode(mode: "audio" | "full", atSeconds: number): Promis
     hls.attachMedia(video);
     video.play().catch(() => {});
   } else {
-    // Safari can play HLS natively.
+    // Native HLS (Safari/WKWebView, and the fallback everywhere): plays fMP4
+    // directly with hardware decode.
     video.src = playlist;
     video.play().catch(() => {});
   }

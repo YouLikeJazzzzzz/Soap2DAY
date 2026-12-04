@@ -274,6 +274,14 @@ async fn hls_start(
     // Feed ffmpeg from our relay, not the provider directly (right user-agent,
     // follows redirects, handles TLS).
     let input = proxied(&st.base, url.as_str());
+
+    // Detect the source codecs up front — a short header read that finishes and
+    // closes before the transcode opens its own connection. It lets the copy path
+    // keep HEVC as hvc1-tagged fMP4 (which Safari/VideoToolbox decode natively,
+    // unlike HEVC in MPEG-TS) and pass already-AAC audio through untouched, so the
+    // common macOS case becomes a near-instant remux instead of a full re-encode.
+    let (is_hevc, is_aac) = if full { (false, false) } else { probe_codecs(ffmpeg, &input).await };
+
     let stderr = std::fs::File::create(std::env::temp_dir().join("tuner-ffmpeg.log"))
         .map(std::process::Stdio::from)
         .unwrap_or_else(|_| std::process::Stdio::null());
@@ -313,8 +321,17 @@ async fn hls_start(
         ]);
     } else {
         cmd.args(["-c:v", "copy"]);
+        if is_hevc {
+            // Safari's HLS needs the hvc1 tag (ffmpeg defaults to hev1, which it
+            // won't decode); required for VideoToolbox playback, free on a copy.
+            cmd.args(["-tag:v", "hvc1"]);
+        }
     }
-    cmd.args(["-c:a", "aac", "-ac", "2", "-b:a", "192k"]);
+    if is_aac {
+        cmd.args(["-c:a", "copy"]); // already AAC — no re-encode
+    } else {
+        cmd.args(["-c:a", "aac", "-ac", "2", "-b:a", "192k"]);
+    }
     cmd.args([
         "-f", "hls",
         // 1s target segments: the player gets something to show sooner (for a
@@ -322,9 +339,13 @@ async fn hls_start(
         "-hls_time", "1",
         "-hls_list_size", "0",
         "-hls_flags", "independent_segments+temp_file",
-        "-hls_segment_type", "mpegts",
+        // fMP4 (CMAF) segments: Safari/WKWebView plays HEVC and H.264 in fMP4 HLS
+        // natively with hardware (VideoToolbox) decode — MPEG-TS can't carry HEVC
+        // for Safari, which forced a full re-encode before. hls.js handles fMP4 too.
+        "-hls_segment_type", "fmp4",
     ]);
-    cmd.arg("-hls_segment_filename").arg(dir.join("s%05d.ts"));
+    cmd.arg("-hls_fmp4_init_filename").arg("init.mp4");
+    cmd.arg("-hls_segment_filename").arg(dir.join("s%05d.m4s"));
     cmd.arg(dir.join("index.m3u8"));
     // Second output: extract the chosen subtitle to a growing WebVTT sidecar, in
     // the same pass (one read of the source). Text subtitles only — the frontend
@@ -351,7 +372,7 @@ async fn hls_start(
     // instead of sitting on a coarse tick; the overall timeout stays ~32s.
     for _ in 0..320 {
         if let Ok(txt) = std::fs::read_to_string(&playlist) {
-            if txt.contains(".ts") {
+            if txt.contains(".m4s") || txt.contains(".ts") {
                 return cors((StatusCode::OK, id).into_response());
             }
         }
@@ -362,6 +383,40 @@ async fn hls_start(
     let log = std::fs::read_to_string(std::env::temp_dir().join("tuner-ffmpeg.log")).unwrap_or_default();
     *st.hls.lock().unwrap() = None;
     fail(StatusCode::GATEWAY_TIMEOUT, format!("transcode produced nothing. {log}"))
+}
+
+/// Reads the source's video/audio codecs from ffmpeg's stream list (a short
+/// header read, closed before the transcode opens its own connection). Used so
+/// the copy path can hvc1-tag HEVC and pass AAC audio through. Returns
+/// `(is_hevc, is_aac)`; on any failure `(false, false)`, which just re-encodes.
+async fn probe_codecs<S: AsRef<std::ffi::OsStr>>(ffmpeg: S, input: &str) -> (bool, bool) {
+    use tokio::io::AsyncReadExt;
+    let mut cmd = tokio::process::Command::new(ffmpeg);
+    cmd.kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        // No output file: ffmpeg prints the input's stream list to stderr, then
+        // exits. Small probe limits keep the header read quick.
+        .args(["-hide_banner", "-analyzeduration", "1500000", "-probesize", "2500000", "-i", input]);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return (false, false),
+    };
+    let mut buf = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            err.read_to_string(&mut buf),
+        )
+        .await;
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    let l = buf.to_lowercase();
+    let is_hevc = l.contains("video: hevc") || l.contains("video: h265");
+    let is_aac = l.contains("audio: aac");
+    (is_hevc, is_aac)
 }
 
 /// Serves a file (playlist or segment) from the active HLS session's temp dir.
@@ -393,6 +448,8 @@ async fn hls_file(State(st): State<ProxyState>, Path((token, id, file)): Path<(S
         "application/vnd.apple.mpegurl"
     } else if file.ends_with(".ts") {
         "video/mp2t"
+    } else if file.ends_with(".m4s") || file.ends_with(".mp4") {
+        "video/mp4" // fMP4 init segment (init.mp4) and media segments (.m4s)
     } else {
         "application/octet-stream"
     };
@@ -634,7 +691,7 @@ Output #0, hls, to 'index.m3u8':
             if let Ok(r) = client.get(&playlist_url).send().await {
                 if r.status() == StatusCode::OK {
                     let t = r.text().await.unwrap();
-                    if t.contains(".ts") {
+                    if t.contains(".m4s") {
                         playlist = t;
                         break;
                     }
@@ -643,10 +700,10 @@ Output #0, hls, to 'index.m3u8':
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
         assert!(playlist.contains("#EXTM3U"), "no playlist: {playlist:?}");
-        assert!(playlist.contains(".ts"), "no segments listed: {playlist}");
+        assert!(playlist.contains(".m4s"), "no segments listed: {playlist}");
 
         // The first segment must be fetchable and non-trivial.
-        let seg_name = playlist.lines().find(|l| l.ends_with(".ts")).unwrap();
+        let seg_name = playlist.lines().find(|l| l.ends_with(".m4s")).unwrap();
         let seg = client.get(format!("{base}/hls/{id}/{seg_name}")).send().await.unwrap();
         assert_eq!(seg.status(), StatusCode::OK);
         assert!(seg.bytes().await.unwrap().len() > 1000, "segment too small");
