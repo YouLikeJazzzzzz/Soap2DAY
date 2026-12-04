@@ -20,6 +20,7 @@ system's own webview for rendering.
 - [Features](#features)
 - [Install](#install)
 - [Usage](#usage)
+- [Controller navigation](#controller-navigation)
 - [Appearance](#appearance)
 - [Build from source](#build-from-source)
 - [How it works](#how-it-works)
@@ -44,6 +45,12 @@ system's own webview for rendering.
 - **Subtitles and audio tracks.** For movies and episodes, the player can switch
   between embedded audio tracks (languages/codecs) and turn on embedded text
   subtitles, both pulled straight from the file. See [Subtitles & audio](#subtitles--audio-tracks).
+- **Controller navigation.** Drive the whole app with a gamepad — **Xbox**,
+  **PlayStation (DualSense)** or the **Xbox Ally X's** built-in pads. The stick
+  or D-pad moves a focus cursor through the UI; the buttons select, go back and
+  run the player. See [Controller navigation](#controller-navigation).
+- **Keyboard transport.** For movies and episodes, `Space` pauses and plays and
+  the arrow keys skip ten seconds, on top of the in-player shortcuts below.
 - **Multiple servers at once.** Add more Xtream accounts in Settings and Tuner
   merges their live, movie and series libraries into one. Each source keeps its
   own favorites and resume positions.
@@ -55,7 +62,8 @@ system's own webview for rendering.
 - **Resume playback** on movies and episodes, picking up where you left off.
 - **Favorites and instant search** across any list.
 - **Appearance** — 30 built-in themes, import/export of custom themes as JSON,
-  and set any image as a frosted-glass background. See [Appearance](#appearance).
+  and a frosted-glass background: pick one of ten built-in backgrounds (one is
+  set on first launch) or use your own photo. See [Appearance](#appearance).
 - **Secure credential storage** — your password is kept in the OS keychain
   (macOS Keychain / Windows Credential Manager), never in a plain-text file.
 - **"Open in VLC"** as a one-click fallback for anything that still won't play
@@ -122,6 +130,8 @@ anyway**. (The app is unsigned; this is expected for self-distributed builds.)
 
 | Key | Action |
 | --- | --- |
+| `Space` | Pause / play (movies and episodes) |
+| `←` / `→` | Skip back / forward 10 seconds (movies and episodes) |
 | `Esc` | Close the browse drawer if open, otherwise the player (or details panel) |
 | `f` | Toggle fullscreen |
 | `L` | Open / close the in-player browse drawer (channels or episodes) |
@@ -134,6 +144,40 @@ is active, and search and Home span them all.
 
 The **Account** screen shows your subscription status, expiry date, and
 connection limits as reported by the provider.
+
+---
+
+## Controller navigation
+
+Tuner can be driven entirely with a game controller, so it works from the couch
+or on a handheld. It uses the browser Gamepad API that both webviews expose, so
+**Xbox** controllers, **PlayStation DualSense** controllers and the **Xbox Ally
+X's** built-in pads all work — anything that reports as a standard gamepad. A
+controller connected at launch is picked up automatically (a short "Controller
+connected" message confirms it); otherwise press any button once.
+
+**In menus** the left stick or D-pad moves an orange focus cursor between
+everything on screen — the sidebar, posters, rows, tabs, menus and settings:
+
+| Input | Action |
+| --- | --- |
+| Left stick / D-pad | Move the focus cursor |
+| **A** / **✕** (Cross) | Select — activate the focused item (or open the search box for typing) |
+| **B** / **◯** (Circle) | Back — close a dialog or drawer, or step up a level |
+
+**In the player** the buttons map to the same transport as the keyboard:
+
+| Input | Action |
+| --- | --- |
+| **A** / **✕** | Pause / play |
+| D-pad ← → or triggers (**LT** / **RT**) | Skip 10 seconds back / forward |
+| **X** / **▢** | Toggle fullscreen |
+| **Y** / **△**, or **LB** | Open the in-player browse drawer |
+| **B** / **◯** | Close the player |
+
+Button names use the Xbox layout; on a DualSense, Cross confirms and Circle goes
+back (the standard Western layout). The mouse and keyboard keep working at the
+same time.
 
 ---
 
@@ -169,9 +213,12 @@ Open **Appearance** in the sidebar to restyle the whole app.
 
   `scheme` is `"dark"` or `"light"`. You can import a single object or an array
   of them; missing tokens fall back to the active theme.
-- **Background image** — set any photo as the app background. The sidebar and
-  panels turn to frosted glass over it, with **Dim** and **Blur** sliders to
-  keep text readable. The image is downscaled on import and stored locally.
+- **Background** — ten built-in backgrounds to choose from, one of which is set
+  on a fresh install, or set your own photo instead. The sidebar and panels turn
+  to frosted glass over it, with **Dim** and **Blur** sliders to keep text
+  readable. "Remove photo" drops back to the chosen built-in; a **None** tile
+  turns the background off. Your own image is downscaled on import and stored
+  locally.
 
 All choices persist between launches and are applied before the first paint.
 
